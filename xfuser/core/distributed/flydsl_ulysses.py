@@ -34,6 +34,7 @@ SUPPORTED_WORLD_SIZES = (2, 4)
 _HEAD_DIM = 128
 
 _OPS = {}
+_ROLE_BUFFERS = {}
 _SIDE_STREAMS = {}
 _CPU_GROUPS = {}
 
@@ -106,7 +107,8 @@ def _get_op(group, shape, device):
             "FlyDSL Ulysses A2A: the op must be built before CUDA graph capture (its construction is a collective)"
         )
     if inbox == "uncached":
-        _ensure_mori_heap(6 * shape[1] * shape[2] * shape[3] * 2)
+        # Both ops (Q/K/V and output) live in the heap; they are about the same size.
+        _ensure_mori_heap(2 * 6 * shape[1] * shape[2] * shape[3] * 2)
     op = AttentionA2AIntraNodeOp(
         rank=dist.get_rank(group),
         world_size=world_size,
@@ -180,6 +182,96 @@ def _(q, k, v, group_name):
     return [q.new_empty(b, s * world_size, h // world_size, d) for _ in range(3)]
 
 
+def output_enabled() -> bool:
+    return str(envs.XDIT_FLYDSL_A2A_OUTPUT).strip().lower() in ("1", "true", "yes", "on")
+
+
+def output_eligible(out, world_size: int) -> bool:
+    """Whether a ``[1, H/P, S, d]`` attention output can take the FlyDSL output exchange."""
+    return (
+        output_enabled()
+        and out.dim() == 4
+        and out.shape[0] == 1
+        and out.shape[3] == _HEAD_DIM
+        and out.shape[2] % world_size == 0
+        and out.dtype == torch.bfloat16
+        and out.is_cuda
+    )
+
+
+def _output_rccl(o, group):
+    world_size = dist.get_world_size(group)
+    b, s, hl, d = o.shape
+    send = o.view(b, world_size, s // world_size, hl, d).permute(1, 0, 2, 3, 4).contiguous()
+    recv = torch.empty_like(send)
+    dist.all_to_all_single(recv, send, group=group)
+    # [P(source = head block), b, S/P, hl, d] -> [b, S/P, P*hl, d]
+    return recv.permute(1, 2, 0, 3, 4).reshape(b, s // world_size, world_size * hl, d)
+
+
+def _role_buffer(device, shape):
+    buf = _ROLE_BUFFERS.get((device.index, shape))
+    if buf is None:
+        buf = torch.empty(shape, device=device, dtype=torch.bfloat16)
+        _ROLE_BUFFERS[(device.index, shape)] = buf
+    return buf
+
+
+@torch.library.custom_op(
+    "xfuser::flydsl_ulysses_out",
+    mutates_args=(),
+    tags=(torch.Tag.cudagraph_unsafe,) if hasattr(torch.Tag, "cudagraph_unsafe") else (),
+)
+def _flydsl_ulysses_out(o: torch.Tensor, group_name: str) -> torch.Tensor:
+    """Attention output ``[1, S, H/P, d]`` (all tokens, local heads; BSHD) -> ``[1, S/P, H, d]``
+    contiguous (local tokens, all heads), on the Q/K/V op with its dims relabelled.
+
+    The op splits its third dim across ranks and stacks its second dim by source rank, so the
+    second dim holds the local heads and the third the tokens grouped by destination rank. It
+    moves three equal roles per call: each destination's S/P tokens are cut into three chunks of
+    ``c`` (the last one padded; pad values are never read back). Role j on rank r receives chunk j
+    of r's tokens with every head, heads in source-rank order, which is the global head order.
+    """
+    group = dist.distributed_c10d._resolve_process_group(group_name)
+    if torch.cuda.is_current_stream_capturing():
+        return _output_rccl(o, group)
+    o = o.contiguous()
+    world_size = dist.get_world_size(group)
+    b, s, hl, d = o.shape
+    block = s // world_size
+    c = -(-block // 3)
+    op = _get_op(group, (1, hl, world_size * c, d), o.device)
+    roles = _role_buffer(o.device, (3, 1, hl, world_size, c, d))
+    out = o.new_empty(1, 3 * c, world_size * hl, d)
+    main = torch.cuda.current_stream(o.device)
+    side = _side_stream(o.device)
+    side.wait_stream(main)
+    with torch.cuda.stream(side):
+        src = o.view(1, world_size, block, hl, d)
+        for j in range(3):
+            n = min(c, block - j * c)
+            roles[j, :, :, :, :n].copy_(src[:, :, j * c : j * c + n].permute(0, 3, 1, 2, 4))
+        for j in range(3):
+            received = op.submit_role(j, roles[j].view(1, hl, world_size * c, d))
+        for j in range(3):
+            out[:, j * c : (j + 1) * c].copy_(received[j].view(1, c, world_size * hl, d))
+    main.wait_stream(side)
+    return out[:, :block] if 3 * c != block else out
+
+
+@_flydsl_ulysses_out.register_fake
+def _(o, group_name):
+    world_size = dist.get_world_size(dist.distributed_c10d._resolve_process_group(group_name))
+    b, s, hl, d = o.shape
+    return o.new_empty(b, s // world_size, world_size * hl, d)
+
+
+def output_exchange(out, group):
+    """Ulysses output exchange: ``[1, H/P, S, d]`` -> ``[1, H, S/P, d]``, like
+    ``usp._ft_c_output_all_to_all``."""
+    return torch.ops.xfuser.flydsl_ulysses_out(out.transpose(1, 2), group.group_name).transpose(1, 2)
+
+
 def exchange(query, key, value, group):
     """Ulysses input exchange: ``[1, H, S_local, d]`` Q/K/V -> ``[1, H/P, S, d]``, like
     ``usp._combined_qkv_all_to_all`` (rank r gets heads ``[r*H/P, (r+1)*H/P)``)."""
@@ -200,6 +292,7 @@ def shutdown() -> None:
             op.close()
     finally:
         _OPS.clear()
+        _ROLE_BUFFERS.clear()
         _SIDE_STREAMS.clear()
         for cpu_group in _CPU_GROUPS.values():
             if dist.is_initialized():

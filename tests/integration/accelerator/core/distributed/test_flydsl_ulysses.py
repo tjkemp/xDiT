@@ -51,7 +51,7 @@ def _worker(rank, world_size, init_method, inbox):
 
     from xfuser.core.distributed import flydsl_ulysses, get_runtime_state
     from yunchang.globals import PROCESS_GROUP
-    from xfuser.model_executor.layers.usp import _combined_qkv_all_to_all
+    from xfuser.model_executor.layers.usp import _combined_qkv_all_to_all, _ft_c_output_all_to_all
 
     device = _setup(rank, world_size, init_method, inbox)
     group = PROCESS_GROUP.ULYSSES_PG
@@ -76,14 +76,34 @@ def _worker(rank, world_size, init_method, inbox):
             for g, w in zip(got, want):
                 assert torch.equal(g, w), f"trio {seed} output was overwritten"
 
-        # Compiled, as MiniMax-H3 runs it (fullgraph), with and without CUDA graphs.
+        # Output exchange: [1, H/P, S, d] (a BSHD attention output) -> [1, H, S/P, d]. Global
+        # lengths 512 and 400 split into 3 equal chunks per destination, and into padded ones.
+        for seq in (256, 200):
+            o = _bhsd(50 + seq, device, seq * world_size)[:, : HEADS // world_size]  # [1, H/P, S, d] view
+            o = o.transpose(1, 2).contiguous().transpose(1, 2)
+            assert flydsl_ulysses.output_eligible(o, world_size)
+            got = flydsl_ulysses.output_exchange(o, group)
+            want = _ft_c_output_all_to_all(o)
+            assert got.shape == want.shape, (got.shape, want.shape)
+            assert torch.equal(got, want), f"output exchange seq={seq} differs from RCCL"
+        kept = []
+        for seed in range(60, 66):
+            o = _bhsd(seed, device, 256 * world_size)[:, : HEADS // world_size]
+            o = o.transpose(1, 2).contiguous().transpose(1, 2)
+            kept.append((flydsl_ulysses.output_exchange(o, group), _ft_c_output_all_to_all(o).clone()))
+        torch.cuda.synchronize()
+        for seed, (got, want) in enumerate(kept, start=60):
+            assert torch.equal(got, want), f"output exchange {seed} was overwritten"
+
+        # Compiled, as MiniMax-H3 runs it (fullgraph), with and without CUDA graphs: Q/K/V in,
+        # a stand-in for attention, output back.
         def block(q, k, v):
             q, k, v = flydsl_ulysses.exchange(q, k, v, group)
-            return q * 2 + k - v
+            return flydsl_ulysses.output_exchange(q * 2 + k - v, group)
 
         def block_rccl(q, k, v):
             q, k, v = _combined_qkv_all_to_all(q, k, v)
-            return q * 2 + k - v
+            return _ft_c_output_all_to_all(q * 2 + k - v)
 
         # Both sides compiled: Inductor fuses the pointwise tail in fp32, unlike eager.
         for mode in ("default", "reduce-overhead"):

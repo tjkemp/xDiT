@@ -1056,6 +1056,7 @@ def USP(
             return out
 
     qkv_amaxes = None
+    flydsl_exchanged = False
     if ulysses_world_size > 1:
         if fp8_comms is not None:
             if extra_inputs:
@@ -1087,6 +1088,7 @@ def USP(
             and flydsl_ulysses.eligible(query, key, value, ulysses_world_size)
         ):
             query, key, value = flydsl_ulysses.exchange(query, key, value, PROCESS_GROUP.ULYSSES_PG)
+            flydsl_exchanged = True
         elif combine_qkv_a2a and query.shape == key.shape == value.shape:
             exchanged = _combined_qkv_all_to_all(query, key, value, *(tensor for _, tensor in extra_inputs))
             query, key, value = exchanged[:3]
@@ -1194,6 +1196,8 @@ def USP(
             )
         if fp8_comms is not None:
             out = fp8_comms_output_all_to_all(out, fp8_comms.o_scale, qkv_amaxes)
+        elif flydsl_exchanged and flydsl_ulysses.output_eligible(out, ulysses_world_size):
+            out = flydsl_ulysses.output_exchange(out, PROCESS_GROUP.ULYSSES_PG)
         else:
             out = _ft_c_output_all_to_all(out)
         if hb_applied:
