@@ -21,6 +21,7 @@ the attention backends would otherwise build themselves.
 
 import functools
 import os
+import threading
 
 import torch
 import torch.distributed as dist
@@ -133,6 +134,33 @@ def _side_stream(device):
     return stream
 
 
+def _persistent(side, make):
+    """Build long-lived state (the op's buffers, the role buffer) where CUDA graph trees cannot
+    claim it. During a graph's eager warmup call they route every allocation of the calling
+    thread into their pool, and anything that outlives the call there fails their pool check, so
+    the state is built on a short-lived helper thread. Under capture the state must exist already
+    (``_get_op`` raises otherwise), so ``make`` only looks it up."""
+    if torch.cuda.is_current_stream_capturing():
+        return make()
+    device = torch.cuda.current_device()
+    result = {}
+
+    def build():
+        try:
+            torch.cuda.set_device(device)
+            with torch.cuda.stream(side):
+                result["value"] = make()
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the calling thread
+            result["error"] = exc
+
+    thread = threading.Thread(target=build, name="flydsl-ulysses-build")
+    thread.start()
+    thread.join()
+    if "error" in result:
+        raise result["error"]
+    return result["value"]
+
+
 def _all_to_all_rccl(q, k, v, group):
     """Same result as the FlyDSL exchange over RCCL, for use under CUDA graph capture."""
     world_size = dist.get_world_size(group)
@@ -161,10 +189,10 @@ def _qkv_impl(q, k, v, group_name, capturable):
     q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     world_size = dist.get_world_size(group)
     b, s, h, d = q.shape
-    op = _get_op(group, q.shape, q.device)
-    outs = [q.new_empty(b, s * world_size, h // world_size, d) for _ in range(3)]
     main = torch.cuda.current_stream(q.device)
     side = _side_stream(q.device)
+    op = _persistent(side, lambda: _get_op(group, q.shape, q.device))
+    outs = [q.new_empty(b, s * world_size, h // world_size, d) for _ in range(3)]
     # Under capture these two waits fork the side stream into the graph and join it back.
     side.wait_stream(main)
     with torch.cuda.stream(side):
@@ -258,11 +286,11 @@ def _out_impl(o, group_name, capturable):
     b, s, hl, d = o.shape
     block = s // world_size
     c = -(-block // 3)
-    op = _get_op(group, (1, hl, world_size * c, d), o.device)
-    roles = _role_buffer(o.device, (3, 1, hl, world_size, c, d))
-    out = o.new_empty(1, 3 * c, world_size * hl, d)
     main = torch.cuda.current_stream(o.device)
     side = _side_stream(o.device)
+    op = _persistent(side, lambda: _get_op(group, (1, hl, world_size * c, d), o.device))
+    roles = _persistent(side, lambda: _role_buffer(o.device, (3, 1, hl, world_size, c, d)))
+    out = o.new_empty(1, 3 * c, world_size * hl, d)
     side.wait_stream(main)
     with torch.cuda.stream(side):
         src = o.view(1, world_size, block, hl, d)

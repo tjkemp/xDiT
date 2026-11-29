@@ -112,12 +112,16 @@ def _worker(rank, world_size, init_method, inbox):
 
         for mode in ("default", "reduce-overhead", "capture"):
             os.environ["XDIT_FLYDSL_A2A_CAPTURE"] = "1" if mode == "capture" else "0"
+            # A sequence length no earlier check used, so the capture mode's ops are built inside
+            # the CUDA graph trees' warmup call (as in a real compiled run), where their buffers
+            # must stay out of the graph pool.
+            seq = 128 if mode == "capture" else 256
             torch._dynamo.reset()
             compiled = torch.compile(block, fullgraph=True, mode="default" if mode == "default" else "reduce-overhead")
             compiled_rccl = torch.compile(block_rccl, fullgraph=True, mode="default")
             for seed in range(10, 20):
                 torch.compiler.cudagraph_mark_step_begin()
-                q, k, v = _trio(seed, device, 256)
+                q, k, v = _trio(seed, device, seq)
                 got = compiled(q, k, v).clone()
                 want = compiled_rccl(q, k, v)
                 assert torch.equal(got, want), f"compiled mode={mode} seed={seed} differs from RCCL"
