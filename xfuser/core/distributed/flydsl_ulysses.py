@@ -146,15 +146,17 @@ def _all_to_all_rccl(q, k, v, group):
     return [t.contiguous() for t in out.unbind(0)]
 
 
-@torch.library.custom_op(
-    "xfuser::flydsl_ulysses_qkv",
-    mutates_args=(),
-    tags=(torch.Tag.cudagraph_unsafe,) if hasattr(torch.Tag, "cudagraph_unsafe") else (),
-)
-def _flydsl_ulysses_qkv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, group_name: str) -> list[torch.Tensor]:
-    """``[1, S_local, H, d]`` Q/K/V (BSHD) -> three ``[1, S, H/P, d]`` contiguous BSHD tensors."""
+_HOST_ISSUED = (torch.Tag.cudagraph_unsafe,) if hasattr(torch.Tag, "cudagraph_unsafe") else ()
+
+
+def capture_enabled() -> bool:
+    """XDIT_FLYDSL_A2A_CAPTURE=1: run the exchanges inside CUDA graphs instead of between them."""
+    return str(envs.XDIT_FLYDSL_A2A_CAPTURE).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _qkv_impl(q, k, v, group_name, capturable):
     group = dist.distributed_c10d._resolve_process_group(group_name)
-    if torch.cuda.is_current_stream_capturing():
+    if torch.cuda.is_current_stream_capturing() and not capturable:
         return _all_to_all_rccl(q, k, v, group)
     q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
     world_size = dist.get_world_size(group)
@@ -163,6 +165,7 @@ def _flydsl_ulysses_qkv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, group
     outs = [q.new_empty(b, s * world_size, h // world_size, d) for _ in range(3)]
     main = torch.cuda.current_stream(q.device)
     side = _side_stream(q.device)
+    # Under capture these two waits fork the side stream into the graph and join it back.
     side.wait_stream(main)
     with torch.cuda.stream(side):
         op.submit_role(0, q)
@@ -175,11 +178,31 @@ def _flydsl_ulysses_qkv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, group
     return outs
 
 
-@_flydsl_ulysses_qkv.register_fake
-def _(q, k, v, group_name):
+def _qkv_fake(q, k, v, group_name):
     world_size = dist.get_world_size(dist.distributed_c10d._resolve_process_group(group_name))
     b, s, h, d = q.shape
     return [q.new_empty(b, s * world_size, h // world_size, d) for _ in range(3)]
+
+
+@torch.library.custom_op("xfuser::flydsl_ulysses_qkv", mutates_args=(), tags=_HOST_ISSUED)
+def _flydsl_ulysses_qkv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, group_name: str) -> list[torch.Tensor]:
+    """``[1, S_local, H, d]`` Q/K/V (BSHD) -> three ``[1, S, H/P, d]`` contiguous BSHD tensors.
+    Runs between CUDA graph partitions."""
+    return _qkv_impl(q, k, v, group_name, capturable=False)
+
+
+# The kernels keep their handshake generations in device memory; the only host state is the
+# buffer parity, which returns to its start after an even number of calls (one per block).
+@torch.library.custom_op("xfuser::flydsl_ulysses_qkv_graph", mutates_args=())
+def _flydsl_ulysses_qkv_graph(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, group_name: str
+) -> list[torch.Tensor]:
+    """As ``flydsl_ulysses_qkv``, captured into CUDA graphs."""
+    return _qkv_impl(q, k, v, group_name, capturable=True)
+
+
+_flydsl_ulysses_qkv.register_fake(_qkv_fake)
+_flydsl_ulysses_qkv_graph.register_fake(_qkv_fake)
 
 
 def output_enabled() -> bool:
@@ -217,12 +240,7 @@ def _role_buffer(device, shape):
     return buf
 
 
-@torch.library.custom_op(
-    "xfuser::flydsl_ulysses_out",
-    mutates_args=(),
-    tags=(torch.Tag.cudagraph_unsafe,) if hasattr(torch.Tag, "cudagraph_unsafe") else (),
-)
-def _flydsl_ulysses_out(o: torch.Tensor, group_name: str) -> torch.Tensor:
+def _out_impl(o, group_name, capturable):
     """Attention output ``[1, S, H/P, d]`` (all tokens, local heads; BSHD) -> ``[1, S/P, H, d]``
     contiguous (local tokens, all heads), on the Q/K/V op with its dims relabelled.
 
@@ -233,7 +251,7 @@ def _flydsl_ulysses_out(o: torch.Tensor, group_name: str) -> torch.Tensor:
     of r's tokens with every head, heads in source-rank order, which is the global head order.
     """
     group = dist.distributed_c10d._resolve_process_group(group_name)
-    if torch.cuda.is_current_stream_capturing():
+    if torch.cuda.is_current_stream_capturing() and not capturable:
         return _output_rccl(o, group)
     o = o.contiguous()
     world_size = dist.get_world_size(group)
@@ -259,23 +277,40 @@ def _flydsl_ulysses_out(o: torch.Tensor, group_name: str) -> torch.Tensor:
     return out[:, :block] if 3 * c != block else out
 
 
-@_flydsl_ulysses_out.register_fake
-def _(o, group_name):
+def _out_fake(o, group_name):
     world_size = dist.get_world_size(dist.distributed_c10d._resolve_process_group(group_name))
     b, s, hl, d = o.shape
     return o.new_empty(b, s // world_size, world_size * hl, d)
 
 
+@torch.library.custom_op("xfuser::flydsl_ulysses_out", mutates_args=(), tags=_HOST_ISSUED)
+def _flydsl_ulysses_out(o: torch.Tensor, group_name: str) -> torch.Tensor:
+    """See ``_out_impl``. Runs between CUDA graph partitions."""
+    return _out_impl(o, group_name, capturable=False)
+
+
+@torch.library.custom_op("xfuser::flydsl_ulysses_out_graph", mutates_args=())
+def _flydsl_ulysses_out_graph(o: torch.Tensor, group_name: str) -> torch.Tensor:
+    """See ``_out_impl``. Captured into CUDA graphs."""
+    return _out_impl(o, group_name, capturable=True)
+
+
+_flydsl_ulysses_out.register_fake(_out_fake)
+_flydsl_ulysses_out_graph.register_fake(_out_fake)
+
+
 def output_exchange(out, group):
     """Ulysses output exchange: ``[1, H/P, S, d]`` -> ``[1, H, S/P, d]``, like
     ``usp._ft_c_output_all_to_all``."""
-    return torch.ops.xfuser.flydsl_ulysses_out(out.transpose(1, 2), group.group_name).transpose(1, 2)
+    op = torch.ops.xfuser.flydsl_ulysses_out_graph if capture_enabled() else torch.ops.xfuser.flydsl_ulysses_out
+    return op(out.transpose(1, 2), group.group_name).transpose(1, 2)
 
 
 def exchange(query, key, value, group):
     """Ulysses input exchange: ``[1, H, S_local, d]`` Q/K/V -> ``[1, H/P, S, d]``, like
     ``usp._combined_qkv_all_to_all`` (rank r gets heads ``[r*H/P, (r+1)*H/P)``)."""
-    outs = torch.ops.xfuser.flydsl_ulysses_qkv(
+    op = torch.ops.xfuser.flydsl_ulysses_qkv_graph if capture_enabled() else torch.ops.xfuser.flydsl_ulysses_qkv
+    outs = op(
         query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), group.group_name
     )
     return tuple(t.transpose(1, 2) for t in outs)

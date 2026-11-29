@@ -71,6 +71,9 @@ environment_variables: Dict[str, Callable[[], Any]] = {
     "XDIT_FLYDSL_A2A_INBOX": lambda: os.environ.get("XDIT_FLYDSL_A2A_INBOX", "auto"),
     # With XDIT_ULYSSES_A2A_FLYDSL=1, also move the post-attention output exchange off RCCL (1/0).
     "XDIT_FLYDSL_A2A_OUTPUT": lambda: os.environ.get("XDIT_FLYDSL_A2A_OUTPUT", "1"),
+    # 1: capture the FlyDSL exchanges into the CUDA graphs (one graph per forward) instead of
+    # running them between graph partitions.
+    "XDIT_FLYDSL_A2A_CAPTURE": lambda: os.environ.get("XDIT_FLYDSL_A2A_CAPTURE", "0"),
 }
 
 

@@ -105,16 +105,26 @@ def _worker(rank, world_size, init_method, inbox):
             q, k, v = _combined_qkv_all_to_all(q, k, v)
             return _ft_c_output_all_to_all(q * 2 + k - v)
 
-        # Both sides compiled: Inductor fuses the pointwise tail in fp32, unlike eager.
-        for mode in ("default", "reduce-overhead"):
+        # Both sides compiled: Inductor fuses the pointwise tail in fp32, unlike eager. "capture"
+        # records the exchanges into the CUDA graph and replays them, with eager exchanges (on the
+        # same ops and buffers) between replays.
+        import os
+
+        for mode in ("default", "reduce-overhead", "capture"):
+            os.environ["XDIT_FLYDSL_A2A_CAPTURE"] = "1" if mode == "capture" else "0"
             torch._dynamo.reset()
-            compiled = torch.compile(block, fullgraph=True, mode=mode)
+            compiled = torch.compile(block, fullgraph=True, mode="default" if mode == "default" else "reduce-overhead")
             compiled_rccl = torch.compile(block_rccl, fullgraph=True, mode="default")
-            for seed in range(10, 14):
+            for seed in range(10, 20):
+                torch.compiler.cudagraph_mark_step_begin()
                 q, k, v = _trio(seed, device, 256)
                 got = compiled(q, k, v).clone()
                 want = compiled_rccl(q, k, v)
                 assert torch.equal(got, want), f"compiled mode={mode} seed={seed} differs from RCCL"
+                if mode == "capture" and seed % 3 == 0:
+                    e = flydsl_ulysses.exchange(q, k, v, group)
+                    assert all(torch.equal(a, b) for a, b in zip(e, _combined_qkv_all_to_all(q, k, v)))
+        os.environ["XDIT_FLYDSL_A2A_CAPTURE"] = "0"
     finally:
         torch.cuda.synchronize()
         get_runtime_state().destroy_distributed_env()
