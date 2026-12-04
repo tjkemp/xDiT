@@ -1,9 +1,12 @@
+import math
+
 import torch
 from typing import Optional, Union, Dict, Any, Tuple
 
 from diffusers.models.transformers.transformer_wan import WanAttnProcessor
 from diffusers.models.transformers.transformer_wan import WanAttention
 from diffusers.models.transformers.transformer_wan import WanTransformer3DModel
+from diffusers.models.transformers.transformer_wan import WanTransformerBlock
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 
 from xfuser.model_executor.layers.usp import (
@@ -21,6 +24,19 @@ from xfuser.core.distributed.attention_a2a import (
     use_fused_a2a_interleave,
     use_fused_a2a_output,
 )
+from xfuser.model_executor.layers.tensor_parallel import (
+    quantize_linear_fp8_,
+    shard_linear_,
+    shard_rms_norm_,
+    tp_column_parallel,
+    tp_fp8_column_parallel_split,
+    tp_fp8_rs_norm_ag,
+    tp_gather_rows,
+    tp_rms_norm,
+    tp_row_parallel,
+    tp_split_rows,
+)
+from xfuser.core.distributed import ipc_workspace
 from xfuser.core.distributed.fp8_comms import register_fp8_comms_eligible_modules
 from xfuser.core.distributed import (
     get_sequence_parallel_world_size,
@@ -28,11 +44,14 @@ from xfuser.core.distributed import (
     get_ulysses_parallel_world_size,
     get_ring_parallel_world_size,
     get_sp_group,
+    get_tensor_model_parallel_world_size,
+    get_tensor_model_parallel_rank,
     get_runtime_state,
     get_ulysses_parallel_group,
 )
 from xfuser.model_executor.layers.attention_processor import xFuserAttentionProcessorRegister
 from xfuser.model_executor.models.transformers.transformers_utils import local_sp_pad_rows, zero_sp_pad_rows_hook
+import xfuser.envs as envs
 from xfuser.envs import PACKAGES_CHECKER
 from xfuser.core.vsa_attention import jenga_scheduled_drop_rate
 from xfuser.model_executor.layers.fused_qk_norm_rope_wan_flydsl import (
@@ -64,6 +83,14 @@ class xFuserWanAttnProcessor(WanAttnProcessor):
         # (SSTA / sparge) to receive layout info like `thw`. Cross-attention and
         # the I2V image-context sub-call below are dense, so they don't read it.
         self.attention_kwargs = attention_kwargs if attention_kwargs is not None else {}
+        # Set by xFuserWanTransformer3DWrapper.shard_for_tensor_parallel: the layer
+        # holds 1/tp of the heads, and its Q/K norms span all of them. It is then
+        # given this rank's rows and gathers them into its Q/K/V projections in
+        # `tp_chunks` pipelined chunks, or through the fused path `tp_fused`
+        # names, "symm_mem" or "sdma" (see layers/tensor_parallel.py).
+        self.tensor_parallel = False
+        self.tp_chunks = 1
+        self.tp_fused = None
 
     def _get_qkv_projections(
         self, attn: "WanAttention", hidden_states: torch.Tensor, encoder_hidden_states: torch.Tensor
@@ -86,6 +113,18 @@ class xFuserWanAttnProcessor(WanAttnProcessor):
             value = attn.to_v(encoder_hidden_states)
         return query, key, value
 
+    def _get_tp_qkv_projections(
+        self, attn: "WanAttention", hidden_states: torch.Tensor, encoder_hidden_states: Optional[torch.Tensor]
+    ):
+        """Q/K/V of this rank's heads over all rows: the rows are gathered from the TP group into Q (and K/V
+        for self-attention). Cross-attention's text K/V are whole on every rank. Projections are fused."""
+        if self.is_cross_attention:
+            query = tp_column_parallel(hidden_states, attn.to_q, "attn2_q", self.tp_chunks, self.tp_fused)
+            key, value = attn.to_kv(encoder_hidden_states).chunk(2, dim=-1)
+            return query, key, value
+        qkv = tp_column_parallel(hidden_states, attn.to_qkv, "attn1_qkv", self.tp_chunks, self.tp_fused)
+        return qkv.chunk(3, dim=-1)
+
     def _get_added_kv_projections(self, attn: "WanAttention", encoder_hidden_states_img: torch.Tensor):
         if attn.fused_projections:
             key_img, value_img = attn.to_added_kv(encoder_hidden_states_img).chunk(2, dim=-1)
@@ -101,8 +140,14 @@ class xFuserWanAttnProcessor(WanAttnProcessor):
         encoder_hidden_states: Optional[torch.Tensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
         rotary_emb: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        tp_defer_out: bool = False,
+        tp_query: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if get_fused_a2a_mode() > 0 and not self.is_cross_attention:
+        """`tp_defer_out` (TP): return the attention output before the row-parallel output projection, [b, rows,
+        heads * d], for the block to pipeline it into its next projection (tp_fp8_rs_norm_ag); `tp_query` (TP
+        cross-attention): this rank's heads of the query, already projected (and biased) over the group's rows."""
+        # The fused attention all-to-all projects full Q/K/V itself; TP's sharded projections take the standard path.
+        if get_fused_a2a_mode() > 0 and not self.is_cross_attention and not self.tensor_parallel:
             return self._call_attention_a2a(
                 attn,
                 hidden_states,
@@ -114,6 +159,8 @@ class xFuserWanAttnProcessor(WanAttnProcessor):
             hidden_states,
             encoder_hidden_states,
             rotary_emb,
+            tp_defer_out=tp_defer_out,
+            tp_query=tp_query,
         )
 
     def _call_standard(
@@ -122,6 +169,8 @@ class xFuserWanAttnProcessor(WanAttnProcessor):
         hidden_states: torch.Tensor,
         encoder_hidden_states: Optional[torch.Tensor],
         rotary_emb: Optional[tuple[torch.Tensor, torch.Tensor]],
+        tp_defer_out: bool = False,
+        tp_query: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         backend = None
         if self.is_cross_attention:
@@ -134,7 +183,13 @@ class xFuserWanAttnProcessor(WanAttnProcessor):
             attn,
             encoder_hidden_states,
         )
-        query, key, value = self._get_qkv_projections(attn, hidden_states, encoder_hidden_states)
+        if self.tensor_parallel and tp_query is not None:  # cross-attention, its query projected by the block
+            key, value = attn.to_kv(encoder_hidden_states).chunk(2, dim=-1)
+            query = tp_query
+        elif self.tensor_parallel:
+            query, key, value = self._get_tp_qkv_projections(attn, hidden_states, encoder_hidden_states)
+        else:
+            query, key, value = self._get_qkv_projections(attn, hidden_states, encoder_hidden_states)
 
         # Collapse norm_q -> norm_k -> apply_rotary_emb(q) -> apply_rotary_emb(k)
         # into a single FlyDSL kernel: inductor cannot fuse RoPE into the norm
@@ -144,7 +199,13 @@ class xFuserWanAttnProcessor(WanAttnProcessor):
         # automatically when importable (no env flag, no Triton path); the entry
         # self-falls-back to the diffusers reference for out-of-envelope shapes.
         # value carries no norm/rope -- it just needs the head split.
-        if has_flydsl() and rotary_emb is not None:
+        if self.tensor_parallel:
+            # norm_q/norm_k normalize across all heads, which TP splits over ranks,
+            # so the RMS needs the TP group's sum; the FlyDSL kernel sees one rank's.
+            site = "attn2_qk_norm" if self.is_cross_attention else "attn1_qk_norm"
+            query, key = tp_rms_norm((query, key), (attn.norm_q, attn.norm_k), site)
+            query, key, value = self._rope_reference(attn, query, key, value, rotary_emb)
+        elif has_flydsl() and rotary_emb is not None:
             query, key = fused_qk_norm_rope(
                 query,
                 key,
@@ -180,6 +241,7 @@ class xFuserWanAttnProcessor(WanAttnProcessor):
             hidden_states,
             activation_dtype,
             hidden_states_img,
+            defer=tp_defer_out,
         )
 
     def _call_attention_a2a(
@@ -318,15 +380,23 @@ class xFuserWanAttnProcessor(WanAttnProcessor):
         ).transpose(1, 2)
         return output.flatten(2, 3).to(activation_dtype)
 
-    @staticmethod
-    def _finish_attention(attn, hidden_states, activation_dtype, hidden_states_img=None):
+    def _finish_attention(self, attn, hidden_states, activation_dtype, hidden_states_img=None, defer=False):
         hidden_states = hidden_states.flatten(2, 3)
         hidden_states = hidden_states.to(activation_dtype)
 
         if hidden_states_img is not None:
             hidden_states = hidden_states + hidden_states_img
 
-        hidden_states = attn.to_out[0](hidden_states)
+        if self.tensor_parallel and defer:  # the block pipelines the output projection into its next one
+            return hidden_states
+        if self.tensor_parallel:
+            # Row-parallel: partial sums over this rank's heads, reduced back to its rows.
+            site = "attn2_out" if self.is_cross_attention else "attn1_out"
+            hidden_states = tp_row_parallel(
+                hidden_states, attn.to_out[0], attn.tp_out_bias, site, self.tp_chunks, self.tp_fused
+            )
+        else:
+            hidden_states = attn.to_out[0](hidden_states)
         hidden_states = attn.to_out[1](hidden_states)
         return hidden_states
 
@@ -340,7 +410,16 @@ class xFuserWanAttnProcessor(WanAttnProcessor):
     ):
         query = attn.norm_q(query)
         key = attn.norm_k(key)
+        return self._rope_reference(attn, query, key, value, rotary_emb)
 
+    def _rope_reference(
+        self,
+        attn: "WanAttention",
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        rotary_emb: Optional[tuple[torch.Tensor, torch.Tensor]],
+    ):
         query = query.unflatten(2, (attn.heads, -1))
         key = key.unflatten(2, (attn.heads, -1))
         value = value.unflatten(2, (attn.heads, -1))
@@ -401,12 +480,80 @@ class xFuserWanSdmaAttnProcessor(xFuserWanAttnProcessor):
         hidden_states: torch.Tensor,
         encoder_hidden_states: Optional[torch.Tensor],
         rotary_emb: Optional[tuple[torch.Tensor, torch.Tensor]],
+        tp_defer_out: bool = False,
+        tp_query: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if (
+            tp_query is None
+            and usp_sdma.overlap_qkv()
+            and self._tp_qk_first_eligible(attn, encoder_hidden_states, rotary_emb)
+        ):
+            output = self._call_tp_qk_first(attn, hidden_states, rotary_emb)
+            if output is not None:
+                return self._finish_attention(
+                    attn, output.transpose(1, 2), hidden_states.dtype, None, defer=tp_defer_out
+                )
         if usp_sdma.overlap_qkv() and self._qk_first_eligible(attn, hidden_states, encoder_hidden_states, rotary_emb):
             output = self._call_qk_first(attn, hidden_states, rotary_emb)
             if output is not None:
                 return self._finish_attention(attn, output.transpose(1, 2), hidden_states.dtype, None)
-        return super()._call_standard(attn, hidden_states, encoder_hidden_states, rotary_emb)
+        return super()._call_standard(
+            attn, hidden_states, encoder_hidden_states, rotary_emb, tp_defer_out=tp_defer_out, tp_query=tp_query
+        )
+
+    def _tp_qk_first_eligible(self, attn, encoder_hidden_states, rotary_emb) -> bool:
+        """Q/K before V under TP: self-attention with the FP8 fused TP sites (XDIT_TP_FP8 with
+        XDIT_TP_COMM_OVERLAP=symm_mem), whose all-gather can keep the gathered rows for V."""
+        return (
+            self.tensor_parallel
+            and not self.is_cross_attention
+            and self.attention_function is USP
+            and self.tp_fused == "symm_mem"
+            and encoder_hidden_states is None
+            and attn.add_k_proj is None
+            and rotary_emb is not None
+            and not torch.is_grad_enabled()
+            and getattr(attn, "fused_projections", False)
+            and getattr(attn.to_qkv, "tp_fp8_weight", None) is not None
+        )
+
+    def _call_tp_qk_first(self, attn, hidden_states, rotary_emb):
+        """TP x Ulysses Q/K before V: the TP all-gather feeds the Q/K columns of the QKV GEMM and keeps
+        the gathered rows; Q/K are normed over the TP group and rotated, head group 0's are sent, and
+        V's GEMM reads the kept rows while they are in flight (usp_sdma.qk_first_grouped_attention).
+        USP's [b, H, s, d], or None."""
+        width = attn.to_qkv.tp_fp8_weight.shape[1] // 3
+        qk, project_rest = tp_fp8_column_parallel_split(hidden_states, attn.to_qkv, 2 * width, "attn1_qk")
+        query, key = qk.chunk(2, dim=-1)
+        query, key = tp_rms_norm((query, key), (attn.norm_q, attn.norm_k), "attn1_qk_norm")
+        query, key, _ = self._rope_reference(attn, query, key, key, rotary_emb)
+
+        def project_v(token):
+            return project_rest(token).unflatten(2, (attn.heads, -1)).transpose(1, 2)
+
+        output = usp_sdma.qk_first_grouped_attention(
+            hidden_states,
+            query.transpose(1, 2),
+            key.transpose(1, 2),
+            project_v,
+            backend=None,
+            attention_kwargs=self.attention_kwargs,
+            group=get_ulysses_parallel_group(),
+            rows=qk.shape[1],
+        )
+        if output is None:
+            # The rows the split all-gather kept must be used before the next TP all-gather.
+            value = project_v(qk.new_empty(0)).transpose(1, 2)
+            output = self.attention_function(
+                query.transpose(1, 2),
+                key.transpose(1, 2),
+                value.transpose(1, 2),
+                backend=None,
+                attention_kwargs=self.attention_kwargs,
+                head_balance_layer=attn,
+                attn_layer=attn,
+            )
+        return output
 
     def _qk_first_eligible(self, attn, hidden_states, encoder_hidden_states, rotary_emb) -> bool:
         """Whether this call can send Q/K before V: plain self-attention in inference, batch one and
@@ -468,6 +615,128 @@ class xFuserWanSdmaAttnProcessor(xFuserWanAttnProcessor):
             attention_kwargs=self.attention_kwargs,
             group=group,
         )
+
+
+def _local_tp_pad_rows(seq_len: int, sp_rank: int, sp_len: int, tp_rank: int, tp_size: int, chunks: int) -> int:
+    """How many of this rank's rows are pad under TP, for a real length `seq_len`.
+
+    Of its SP rank's `sp_len` rows, a TP rank holds blocks tp_rank, tp_size +
+    tp_rank, ... of tp_size * chunks (see tp_split_rows). Its rows keep global
+    order, so the pad, which trails the global sequence, trails them too.
+    """
+    block = sp_len // (tp_size * chunks)
+    first_row = sp_rank * sp_len
+    return sum(min(block, max(0, first_row + (c * tp_size + tp_rank + 1) * block - seq_len)) for c in range(chunks))
+
+
+class xFuserWanTPTransformerBlock(WanTransformerBlock):
+    """WanTransformerBlock over a TP-sharded residual stream.
+
+    `xFuserWanTransformer3DWrapper.shard_for_tensor_parallel` gives blocks this
+    class. The residual rows are split across the TP group. Each attention and
+    the FFN all-gather the group's rows into their column-parallel projections
+    and reduce-scatter their row-parallel output projections (the attention
+    processors do so inside attn1/attn2), in `tp_chunks` pipelined chunks or
+    through the fused path `tp_fused` names. Row-parallel biases are added once, after the reduction. Cross-attention
+    instead runs unsharded on the local rows when `shard_cross_attention` is
+    False. The modulation, norms and gated residuals are diffusers', applied to
+    the local rows.
+    """
+
+    tp_chain = False
+
+    def _forward_chained(self, hidden_states, encoder_hidden_states, rotary_emb, mods):
+        """forward() with each attention's output projection pipelined, piece by piece, through the residual
+        update and the next norm (+ modulation) into the next projection (tp_fp8_rs_norm_ag): attn1's into
+        cross-attention's query, attn2's into the FFN's first projection. Same math as forward()."""
+        shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = mods
+        norm_hidden_states = (self.norm1(hidden_states.float()) * (1 + scale_msa) + shift_msa).type_as(hidden_states)
+        o = self.attn1.processor(self.attn1, norm_hidden_states, None, None, rotary_emb, tp_defer_out=True)
+        hidden_states, query = tp_fp8_rs_norm_ag(
+            o,
+            self.attn1.to_out[0],
+            self.attn1.tp_out_bias,
+            hidden_states,
+            gate_msa,
+            self.norm2,
+            None,
+            self.attn2.to_q,
+            "attn1_out_attn2_q",
+        )
+        o = self.attn2.processor(
+            self.attn2, hidden_states, encoder_hidden_states, None, None, tp_defer_out=True, tp_query=query
+        )
+        act = self.ffn.net[0]
+        hidden_states, up = tp_fp8_rs_norm_ag(
+            o,
+            self.attn2.to_out[0],
+            self.attn2.tp_out_bias,
+            hidden_states,
+            None,
+            self.norm3,
+            (c_scale_msa, c_shift_msa),
+            act.proj,
+            "attn2_out_ffn_up",
+        )
+        ff_output = tp_row_parallel(
+            self.ffn.net[1](act.gelu(up)),
+            self.ffn.net[2],
+            self.ffn_out_bias,
+            "ffn_down",
+            self.tp_chunks,
+            self.tp_fused,
+        )
+        return (hidden_states.float() + ff_output.float() * c_gate_msa).type_as(hidden_states)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        temb: torch.Tensor,
+        rotary_emb: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.tp_chain and temb.ndim == 3 and hidden_states.shape[0] == 1:
+            mods = (self.scale_shift_table + temb.float()).chunk(6, dim=1)
+            return self._forward_chained(hidden_states, encoder_hidden_states, rotary_emb, mods)
+        if temb.ndim == 4:
+            # temb: batch_size, seq_len, 6, inner_dim (wan2.2 ti2v)
+            shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
+                self.scale_shift_table.unsqueeze(0) + temb.float()
+            ).chunk(6, dim=2)
+            shift_msa = shift_msa.squeeze(2)
+            scale_msa = scale_msa.squeeze(2)
+            gate_msa = gate_msa.squeeze(2)
+            c_shift_msa = c_shift_msa.squeeze(2)
+            c_scale_msa = c_scale_msa.squeeze(2)
+            c_gate_msa = c_gate_msa.squeeze(2)
+        else:
+            # temb: batch_size, 6, inner_dim (wan2.1/wan2.2 14B)
+            shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
+                self.scale_shift_table + temb.float()
+            ).chunk(6, dim=1)
+
+        # 1. Self-attention
+        norm_hidden_states = (self.norm1(hidden_states.float()) * (1 + scale_msa) + shift_msa).type_as(hidden_states)
+        attn_output = self.attn1(norm_hidden_states, None, None, rotary_emb)
+        hidden_states = (hidden_states.float() + attn_output * gate_msa).type_as(hidden_states)
+
+        # 2. Cross-attention; replicated, it also runs on the local rows, against the whole text.
+        norm_hidden_states = self.norm2(hidden_states.float()).type_as(hidden_states)
+        attn_output = self.attn2(norm_hidden_states, encoder_hidden_states, None, None)
+        hidden_states = hidden_states + attn_output
+
+        # 3. Feed-forward: diffusers' GELU(proj) -> dropout -> linear, its two linears split.
+        norm_hidden_states = (self.norm3(hidden_states.float()) * (1 + c_scale_msa) + c_shift_msa).type_as(
+            hidden_states
+        )
+        act = self.ffn.net[0]
+        ff_hidden = act.gelu(tp_column_parallel(norm_hidden_states, act.proj, "ffn_up", self.tp_chunks, self.tp_fused))
+        ff_output = tp_row_parallel(
+            self.ffn.net[1](ff_hidden), self.ffn.net[2], self.ffn_out_bias, "ffn_down", self.tp_chunks, self.tp_fused
+        )
+        hidden_states = (hidden_states.float() + ff_output.float() * c_gate_msa).type_as(hidden_states)
+
+        return hidden_states
 
 
 class xFuserWanTransformer3DWrapper(WanTransformer3DModel):
@@ -538,6 +807,95 @@ class xFuserWanTransformer3DWrapper(WanTransformer3DModel):
         self._sp_pad = {"local_rows": 0}
         for block in self.blocks:
             block.register_forward_hook(zero_sp_pad_rows_hook(self._sp_pad))
+        # Tensor parallelism is on once shard_for_tensor_parallel has split the weights.
+        self._tp_size = 1
+        self._tp_rank = 0
+        self._tp_chunks = 1
+
+    def shard_for_tensor_parallel(
+        self, shard_cross_attention: bool = True, overlap_chunks: int = 1, fused_comm: Optional[str] = None
+    ) -> None:
+        """Split the blocks' weights across the TP group, Megatron style.
+
+        Q/K/V and the FFN's first projection are column-parallel and their
+        output projections row-parallel, so each rank holds 1/tp of the heads
+        and of the FFN's inner features. Q/K norm weights split with the heads,
+        and each attention's projections are fused (`to_qkv`, or `to_kv` with
+        `to_q` for cross-attention) so one gather feeds one GEMM. The
+        embeddings, modulation tables and output head stay replicated. Blocks
+        become xFuserWanTPTransformerBlock, and forward() splits the residual
+        rows over the TP group as well as the SP group.
+
+        With `shard_cross_attention` False, cross-attention keeps its full
+        weights and runs on each rank's own rows, without communication.
+        `overlap_chunks` > 1 pipelines each collective against its GEMM in that
+        many chunks, with the residual rows block-cyclic (see layers/tensor_parallel.py).
+        `fused_comm="symm_mem"` runs each pair through torch's symm_mem fused
+        ops instead, on contiguous rows; `fused_comm="sdma"` (ROCm) gathers
+        each all-gather + GEMM on SDMA copy engines in `overlap_chunks` pieces
+        (layers/sdma_all_gather.py), reduce-scatters as with chunks alone.
+        """
+        if fused_comm not in (None, "symm_mem", "sdma"):
+            raise ValueError(f"fused_comm must be None, 'symm_mem' or 'sdma'; got {fused_comm!r}")
+        if fused_comm == "symm_mem" and overlap_chunks != 1:
+            raise ValueError("fused_comm='symm_mem' pipelines on its own; it takes no overlap_chunks")
+        if fused_comm == "symm_mem":
+            # On torch's patched ROCm SDMA ops: inboxes over hipIpc, not torch's rendezvoused workspace.
+            ipc_workspace.install_torch_sdma_inbox()
+        tp_size = get_tensor_model_parallel_world_size()
+        if tp_size == 1 or self._tp_size > 1:
+            return
+        tp_rank = get_tensor_model_parallel_rank()
+        if self.config.num_attention_heads % tp_size != 0:
+            raise ValueError(
+                f"{self.config.num_attention_heads} attention heads do not split across {tp_size} TP ranks"
+            )
+        for block in self.blocks:
+            block.shard_cross_attention = shard_cross_attention
+            block.tp_chunks = overlap_chunks
+            block.tp_fused = fused_comm
+            for name in ("attn1", "attn2") if shard_cross_attention else ("attn1",):
+                attn = getattr(block, name)
+                if getattr(attn, "fused_projections", False) or attn.add_k_proj is not None:
+                    raise NotImplementedError(
+                        "Wan tensor parallelism supports neither fused projections nor I2V image keys"
+                    )
+                for linear in (attn.to_q, attn.to_k, attn.to_v):
+                    shard_linear_(linear, 0, tp_rank, tp_size)
+                out_bias = shard_linear_(attn.to_out[0], 1, tp_rank, tp_size)
+                attn.register_parameter("tp_out_bias", torch.nn.Parameter(out_bias, requires_grad=False))
+                shard_rms_norm_(attn.norm_q, tp_rank, tp_size)
+                shard_rms_norm_(attn.norm_k, tp_rank, tp_size)
+                attn.fuse_projections()
+                # fuse_projections keeps the separate linears; the TP processor reads only the fused ones.
+                for unused in ("to_k", "to_v") if attn.is_cross_attention else ("to_q", "to_k", "to_v"):
+                    delattr(attn, unused)
+                attn.heads //= tp_size
+                attn.inner_dim //= tp_size
+                attn.kv_inner_dim //= tp_size
+                attn.processor.tensor_parallel = True
+                attn.processor.tp_chunks = overlap_chunks
+                attn.processor.tp_fused = fused_comm
+            # The Ulysses head balancer permutes this rank's heads only.
+            block.attn1.head_perm = torch.arange(block.attn1.heads, device=block.attn1.head_perm.device)
+            shard_linear_(block.ffn.net[0].proj, 0, tp_rank, tp_size)
+            out_bias = shard_linear_(block.ffn.net[2], 1, tp_rank, tp_size)
+            block.register_parameter("ffn_out_bias", torch.nn.Parameter(out_bias, requires_grad=False))
+            block.__class__ = xFuserWanTPTransformerBlock
+            if fused_comm == "symm_mem" and envs.environment_variables["XDIT_TP_FP8"]().strip() == "1":
+                # Row-wise FP8 GEMMs at every TP site (the linears tp_column/row_parallel take).
+                for name in ("attn1", "attn2") if shard_cross_attention else ("attn1",):
+                    attn = getattr(block, name)
+                    # Cross-attention's K/V come from the text context on each rank, not through a TP site.
+                    quantize_linear_fp8_(attn.to_q if attn.is_cross_attention else attn.to_qkv)
+                    quantize_linear_fp8_(attn.to_out[0])
+                quantize_linear_fp8_(block.ffn.net[0].proj)
+                quantize_linear_fp8_(block.ffn.net[2])
+                # attention outputs pipelined into the next projection (tp_fp8_rs_norm_ag)
+                block.tp_chain = shard_cross_attention and envs.environment_variables["XDIT_TP_RELAY_CHAIN"]() == "1"
+        self._tp_size = tp_size
+        self._tp_rank = tp_rank
+        self._tp_chunks = overlap_chunks
 
     def _update_vsa_attention_kwargs(self, timestep: torch.LongTensor) -> None:
         """Publish the current AITER VSA schedule values to its backend."""
@@ -638,6 +996,16 @@ class xFuserWanTransformer3DWrapper(WanTransformer3DModel):
             # We only reach this for Wan2.1, when doing cross attention with image embeddings
             encoder_hidden_states = torch.concat([encoder_hidden_states_image, encoder_hidden_states], dim=1)
 
+        # Under tensor parallelism the residual rows split once more, over the TP
+        # ranks of each SP rank (in tp_chunks blocks each, see tp_split_rows): the
+        # blocks all-gather the TP group's rows back into this SP rank's chunk
+        # before attention, which RoPE is chunked for.
+        rows_multiple = sp_world_size * self._tp_size * self._tp_chunks
+        if self._tp_size > 1:
+            # XDIT_TP_ROW_ALIGN: each TP rank's rows a multiple of it (e.g. a GEMM tile height, for kernels that
+            # take whole tiles per rank); the extra rows are SP pad, masked like any other.
+            rows_multiple *= int(envs.environment_variables["XDIT_TP_ROW_ALIGN"]())
+
         # Part of sequence parallel: given the resolution, we may need to pad the sequence length to match this prior to chunking
         seq_len = hidden_states.shape[1]
         attention_a2a_padding = (
@@ -647,16 +1015,31 @@ class xFuserWanTransformer3DWrapper(WanTransformer3DModel):
             and not get_runtime_state().runtime_config.use_sparseattn_head_balance
         )
         pad_multiple = fused_a2a_pad_multiple(sp_world_size) if attention_a2a_padding else sp_world_size
-        pad_amount = (pad_multiple - (hidden_states.shape[1] % pad_multiple)) % pad_multiple
+        # Under TP the rows must also split into tp_size * tp_chunks blocks per SP rank.
+        pad_multiple = math.lcm(pad_multiple, rows_multiple)
+        pad_amount = (pad_multiple - (seq_len % pad_multiple)) % pad_multiple
         # Padded keys would act as an attention sink. Publish the real global
         # length for ordinary USP slicing or direct packed K/V output.
         self._self_attn_kwargs["valid_kv_len"] = seq_len if pad_amount else None
-        hidden_states = self._chunk_and_pad_sequence(hidden_states, sp_world_rank, sp_world_size, pad_amount, dim=1)
-        self._sp_pad["local_rows"] = local_sp_pad_rows(seq_len, hidden_states.shape[1], sp_world_rank)
+
+        def split_rows(x):
+            x = self._chunk_and_pad_sequence(x, sp_world_rank, sp_world_size, pad_amount, dim=1)
+            if self._tp_size > 1:
+                x = tp_split_rows(x, self._tp_rank, self._tp_size, self._tp_chunks)
+            return x
+
+        sp_len = (seq_len + pad_amount) // sp_world_size
+        hidden_states = split_rows(hidden_states)
+        if self._tp_size > 1:
+            self._sp_pad["local_rows"] = _local_tp_pad_rows(
+                seq_len, sp_world_rank, sp_len, self._tp_rank, self._tp_size, self._tp_chunks
+            )
+        else:
+            self._sp_pad["local_rows"] = local_sp_pad_rows(seq_len, hidden_states.shape[1], sp_world_rank)
 
         if ts_seq_len is not None:  # (wan2.2 ti2v)
-            temb = self._chunk_and_pad_sequence(temb, sp_world_rank, sp_world_size, pad_amount, dim=1)
-            timestep_proj = self._chunk_and_pad_sequence(timestep_proj, sp_world_rank, sp_world_size, pad_amount, dim=1)
+            temb = split_rows(temb)
+            timestep_proj = split_rows(timestep_proj)
 
         freqs_cos, freqs_sin = rotary_emb
 
@@ -698,6 +1081,8 @@ class xFuserWanTransformer3DWrapper(WanTransformer3DModel):
         hidden_states = (self.norm_out(hidden_states.float()) * (1 + scale) + shift).type_as(hidden_states)
         hidden_states = self.proj_out(hidden_states)
 
+        if self._tp_size > 1:
+            hidden_states = tp_gather_rows(hidden_states, self._tp_chunks)
         hidden_states = self._gather_and_unpad(hidden_states, pad_amount, dim=-2)
 
         hidden_states = hidden_states.reshape(

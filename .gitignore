@@ -13,3 +13,7 @@ dist/*
 site/
 .venv-docs/
 *.mp4
+
+# SDMA transport built into the package (xfuser/model_executor/layers/sdma_build.py)
+xfuser/model_executor/layers/libsdma_all_gather.so
+xfuser/model_executor/layers/libsdma_all_gather.so.source-sha1

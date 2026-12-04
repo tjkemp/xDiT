@@ -1,0 +1,2917 @@
+From b0c5821b14dadf1afc85c8c34ef1dda05bd7b60c Mon Sep 17 00:00:00 2001
+From: jjuvonen-amd <joni.juvonen@amd.com>
+Date: Mon, 2 Nov 2026 12:54:29 +0000
+Subject: [PATCH] [ROCm] symm_mem: fused all-gather + matmul and matmul +
+ reduce-scatter on SDMA engines (prototype)
+
+For large inputs, fused_all_gather_matmul and fused_matmul_reduce_scatter copy
+shards out of peers' symmetric-memory buffers with tensor copies. On ROCm, HIP
+runs concurrent copies from those buffers one at a time, so the all-gather
+moves at about one link's rate, and the copies compete with the matmuls for
+compute units.
+
+This adds an opt-in ROCm path (TORCH_SYMM_MEM_ENABLE_ROCM_SDMA=1). Every rank
+pushes its data into each peer's inbox with ROCr's
+hsa_amd_memory_async_copy_on_engine: one SDMA engine per peer (the engine ROCr
+prefers for writing to that peer), all peers at once, in pieces, each piece's
+matmul starting as soon as it has landed. A spare engine writes a per-sender
+flag once a peer's piece has landed; a one-thread kernel waits for the flags,
+bounded by a timeout, and another releases the copies after a barrier. Rows
+land in natural order, so results, return_A and output strides match the
+default path.
+
+By default (TORCH_SYMM_MEM_ROCM_SDMA_INBOX=ipc) each rank's inbox is plain
+device memory that peers map with hipIpc handles, and the barrier is a
+one-thread kernel on arrival words mapped the same way, bounded like the flag
+waits; the path never rendezvouses symmetric memory, which on some amdgpu 6.x
+drivers moves the memory to the host. TORCH_SYMM_MEM_ROCM_SDMA_INBOX=symm_mem
+uses the group's symmetric-memory workspace and its barrier instead.
+
+The fp8 variants, fused_all_gather_scaled_matmul and
+fused_scaled_matmul_reduce_scatter, take the same path with tensor-wise or
+row-wise scales. A push carries several copies of their own sizes under one
+flag, so row-wise scales sharded with A land with A's rows. _scaled_mm takes
+matrices only, so each piece runs one _scaled_mm per rank or per owner.
+
+Each call picks its pieces per rank from its size: the most, up to 8, that
+keep a piece at least 16 MiB (TORCH_SYMM_MEM_ROCM_SDMA_CHUNKS overrides).
+
+Results are deterministic: the reduce-scatter sums each piece's partial sums in
+rank order, in fp32, so reruns are bitwise equal.
+
+Captured calls issue their copies from a host-function node on every replay.
+Unsupported cases (last-dim gather/scatter, a scaled reduce-scatter of an A
+reshaped with another scatter dim, unvalidated architectures unless
+TORCH_SYMM_MEM_ROCM_SDMA_ALLOW_UNTESTED=1) take the default path.
+
+The transport (_rocm_sdma.hip) is built with torch.utils.cpp_extension on
+first use and called through ctypes; a C++ port under
+torch/csrc/distributed/c10d/symm_mem is the follow-up for review.
+
+Test plan:
+python test/distributed/test_symmetric_memory.py -k "AsyncTPTest or AsyncTPRocmSdmaTest"
+TORCH_SYMM_MEM_ENABLE_ROCM_SDMA=1 python test/distributed/test_symmetric_memory.py -k AsyncTPTest
+---
+ test/distributed/test_symmetric_memory.py     |  817 +++++++++++++
+ .../distributed/_symmetric_memory/__init__.py |   85 ++
+ .../_symmetric_memory/_rocm_sdma.hip          |  797 ++++++++++++
+ .../_symmetric_memory/_rocm_sdma.py           | 1076 +++++++++++++++++
+ 4 files changed, 2775 insertions(+)
+ create mode 100644 torch/distributed/_symmetric_memory/_rocm_sdma.hip
+ create mode 100644 torch/distributed/_symmetric_memory/_rocm_sdma.py
+
+diff --git a/test/distributed/test_symmetric_memory.py b/test/distributed/test_symmetric_memory.py
+index 2ded4493e84..6cc324859fb 100644
+--- a/test/distributed/test_symmetric_memory.py
++++ b/test/distributed/test_symmetric_memory.py
+@@ -1,5 +1,6 @@
+ # Owner(s): ["module: c10d"]
+ 
++import functools
+ import itertools
+ import json
+ import os
+@@ -35,6 +36,7 @@ from torch.distributed._symmetric_memory import (
+     _fused_all_gather_matmul_fallback,
+     _fused_all_gather_scaled_matmul_fallback,
+     _fused_matmul_reduce_scatter_fallback,
++    _fused_scaled_matmul_reduce_scatter_fallback,
+     _test_mode,
+     restride_A_for_fused_matmul_reduce_scatter,
+     restride_A_shard_for_fused_all_gather_matmul,
+@@ -2000,6 +2002,821 @@ class AsyncTPTest(MultiProcContinuousTest):
+         self.assertTrue(torch.allclose(x, t))
+ 
+ 
++# The SDMA path on any ROCm GPU, validated or not (see _rocm_sdma.py).
++_ROCM_SDMA_ENV = {
++    "TORCH_SYMM_MEM_ENABLE_ROCM_SDMA": "1",
++    "TORCH_SYMM_MEM_ROCM_SDMA_ALLOW_UNTESTED": "1",
++}
++
++
++def _each_inbox(test):
++    """Runs `test` with each inbox of the SDMA path (TORCH_SYMM_MEM_ROCM_SDMA_INBOX)."""
++
++    @functools.wraps(test)
++    def run(self, *args, inbox: str, **kwargs):
++        with mock.patch.dict(os.environ, {"TORCH_SYMM_MEM_ROCM_SDMA_INBOX": inbox}):
++            return test(self, *args, **kwargs)
++
++    return parametrize("inbox", ["ipc", "symm_mem"])(run)
++
++
++def _rocm_sdma_num_calls() -> dict[str, int]:
++    from torch.distributed._symmetric_memory import _rocm_sdma
++
++    return _rocm_sdma.num_calls
++
++
++@skipIf(not TEST_WITH_ROCM, "the SDMA path of the fused ops is ROCm only")
++@skipIf(not PLATFORM_SUPPORTS_SYMM_MEM, "SymmMem is not supported on this ROCm arch")
++@instantiate_parametrized_tests
++@requires_accelerator_p2p_access()
++class AsyncTPRocmSdmaTest(MultiProcContinuousTest):
++    """The fused ops with TORCH_SYMM_MEM_ENABLE_ROCM_SDMA=1 match their fallbacks,
++    and the cases the SDMA path supports take it."""
++
++    @property
++    def device(self) -> torch.device:
++        return torch.device(device_type, self.rank)
++
++    def _init_process(self):
++        device_module.set_device(self.device)
++        torch.manual_seed(42 + self.rank)
++
++    @staticmethod
++    def _sdma_calls(op: str) -> int:
++        from torch.distributed._symmetric_memory import _rocm_sdma
++
++        return _rocm_sdma.num_calls[op]
++
++    def _assert_close_to_fp32(self, actual, expected) -> None:
++        # bf16 results against an fp32 reference of the same bf16 inputs: the
++        # fallback's own bf16 reduce-scatter rounds each partial sum it adds,
++        # so it is no closer to the exact result than this path.
++        scale = expected.float().abs().max().item()
++        torch.testing.assert_close(
++            actual.float(), expected.float(), rtol=2e-2, atol=1e-2 * scale
++        )
++
++    @skip_if_lt_x_gpu(2)
++    @parametrize("gather_dim", [0, 1, 2])
++    @mock.patch.dict(os.environ, _ROCM_SDMA_ENV)
++    @_each_inbox
++    def test_fused_all_gather_matmul(self, gather_dim: int) -> None:
++        self._init_process()
++        BATCH, M, N, K = 8, 64, 16, 32
++        group_name = dist.group.WORLD.group_name
++        A_shard_shape = [BATCH, M, K]
++        A_shard_shape[gather_dim] //= self.world_size
++        A_shard = torch.rand(A_shard_shape, device=device_type)
++        Bs = [torch.rand(K, N, device=device_type) for _ in range(3)]
++
++        calls = self._sdma_calls("fused_all_gather_matmul")
++        ag_0, mm_0 = _fused_all_gather_matmul_fallback(
++            A_shard, Bs, gather_dim=gather_dim, group_name=group_name
++        )
++        ag_1, mm_1 = torch.ops.symm_mem.fused_all_gather_matmul(
++            A_shard, Bs, gather_dim=gather_dim, group_name=group_name
++        )
++
++        # Gathering the last dim is left to the default path.
++        self.assertEqual(
++            self._sdma_calls("fused_all_gather_matmul") - calls,
++            0 if gather_dim == 2 else 1,
++        )
++        torch.testing.assert_close(ag_1, ag_0, rtol=0, atol=0)
++        self.assertEqual(ag_1.stride(), ag_0.stride())
++        for out_1, out_0 in zip(mm_1, mm_0):
++            torch.testing.assert_close(out_1, out_0)
++            self.assertEqual(out_1.stride(), out_0.stride())
++
++    @skip_if_lt_x_gpu(2)
++    @parametrize("scatter_dim", [0, 1, 2])
++    @mock.patch.dict(os.environ, _ROCM_SDMA_ENV)
++    @_each_inbox
++    def test_fused_matmul_reduce_scatter(self, scatter_dim: int) -> None:
++        self._init_process()
++        BATCH, M, N, K = 8, 64, 16, 1024
++        group_name = dist.group.WORLD.group_name
++        A = torch.rand(BATCH, M, K, device=device_type)
++        B = torch.rand(K, N, device=device_type)
++
++        calls = self._sdma_calls("fused_matmul_reduce_scatter")
++        output_0 = _fused_matmul_reduce_scatter_fallback(
++            A, B, "avg", scatter_dim=scatter_dim, group_name=group_name
++        )
++        output_1 = torch.ops.symm_mem.fused_matmul_reduce_scatter(
++            A, B, "avg", scatter_dim=scatter_dim, group_name=group_name
++        )
++
++        # Scattering the last dim is left to the default path.
++        self.assertEqual(
++            self._sdma_calls("fused_matmul_reduce_scatter") - calls,
++            0 if scatter_dim == 2 else 1,
++        )
++        torch.testing.assert_close(output_1, output_0, rtol=1e-5, atol=1e-5)
++        self.assertEqual(output_1.stride(), output_0.stride())
++
++    def test_auto_chunks(self) -> None:
++        """Without TORCH_SYMM_MEM_ROCM_SDMA_CHUNKS, the piece count follows the bytes per rank."""
++        from torch.distributed._symmetric_memory import _rocm_sdma
++
++        piece = _rocm_sdma.AUTO_MIN_PIECE_BYTES
++        with mock.patch.dict(os.environ, {"TORCH_SYMM_MEM_ROCM_SDMA_CHUNKS": ""}):
++            self.assertEqual(_rocm_sdma._chunks(64, piece // 128), 1)
++            self.assertEqual(_rocm_sdma._chunks(64, piece // 32), 2)
++            self.assertEqual(_rocm_sdma._chunks(64, piece // 11), 4)
++            self.assertEqual(_rocm_sdma._chunks(64, piece), 8)
++            # Lowered to a count that divides the rows.
++            self.assertEqual(_rocm_sdma._chunks(66, piece), 6)
++        with mock.patch.dict(os.environ, {"TORCH_SYMM_MEM_ROCM_SDMA_CHUNKS": "3"}):
++            self.assertEqual(_rocm_sdma._chunks(64, piece), 2)
++
++    @skip_if_lt_x_gpu(2)
++    @parametrize("chunks", [1, 3, 4])
++    def test_bfloat16_batch_and_chunks(self, chunks: int) -> None:
++        """Several pieces per rank in flight at once, a batch of two, two Bs."""
++        self._init_process()
++        group_name = dist.group.WORLD.group_name
++        A_shard = torch.randn(2, 384, 512, device=device_type, dtype=torch.bfloat16)
++        Bs = [
++            torch.randn(640, 512, device=device_type, dtype=torch.bfloat16).t(),
++            torch.randn(512, 256, device=device_type, dtype=torch.bfloat16),
++        ]
++        A = torch.randn(
++            2, 384 * self.world_size, 512, device=device_type, dtype=torch.bfloat16
++        )
++
++        env = {**_ROCM_SDMA_ENV, "TORCH_SYMM_MEM_ROCM_SDMA_CHUNKS": str(chunks)}
++        with mock.patch.dict(os.environ, env):
++            ag_1, mm_1 = torch.ops.symm_mem.fused_all_gather_matmul(
++                A_shard, Bs, gather_dim=1, group_name=group_name, return_A=False
++            )
++            rs_1 = torch.ops.symm_mem.fused_matmul_reduce_scatter(
++                A, Bs[1], "sum", scatter_dim=1, group_name=group_name
++            )
++        _, mm_0 = _fused_all_gather_matmul_fallback(
++            A_shard.float(),
++            [B.float() for B in Bs],
++            gather_dim=1,
++            group_name=group_name,
++        )
++        rs_0 = _fused_matmul_reduce_scatter_fallback(
++            A.float(), Bs[1].float(), "sum", scatter_dim=1, group_name=group_name
++        )
++
++        self.assertIsNone(ag_1)
++        for out_1, out_0 in zip(mm_1, mm_0):
++            self._assert_close_to_fp32(out_1, out_0)
++        self._assert_close_to_fp32(rs_1, rs_0)
++
++    @skip_if_lt_x_gpu(2)
++    @mock.patch.dict(os.environ, _ROCM_SDMA_ENV)
++    def test_fused_matmul_reduce_scatter_bfloat16_custom_reduce(self) -> None:
++        self._init_process()
++        M, N, K = 64, 32, 1024
++        group_name = dist.group.WORLD.group_name
++        A = torch.rand(M, K, device=device_type, dtype=torch.bfloat16)
++        B = torch.rand(K, N, device=device_type, dtype=torch.bfloat16)
++
++        output_0 = _fused_matmul_reduce_scatter_fallback(
++            A, B, "avg", scatter_dim=0, group_name=group_name
++        )
++        output_1 = torch.ops.symm_mem.fused_matmul_reduce_scatter(
++            A, B, "avg", scatter_dim=0, group_name=group_name
++        )
++        torch.testing.assert_close(output_0, output_1, rtol=1e-2, atol=1e-2)
++        self.assertEqual(output_0.stride(), output_1.stride())
++
++    @skip_if_lt_x_gpu(2)
++    @mock.patch.dict(os.environ, _ROCM_SDMA_ENV)
++    @_each_inbox
++    def test_graph_capture(self) -> None:
++        """Captured calls issue their copies from a host-function node on every
++        replay."""
++        self._init_process()
++        group_name = dist.group.WORLD.group_name
++        A_shard = torch.randn(1, 256, 128, device=device_type, dtype=torch.bfloat16)
++        A = torch.randn(
++            1, 256 * self.world_size, 128, device=device_type, dtype=torch.bfloat16
++        )
++        B = torch.randn(128, 96, device=device_type, dtype=torch.bfloat16)
++
++        # Eager calls with the same shapes size the workspace, which cannot grow
++        # during capture.
++        torch.ops.symm_mem.fused_all_gather_matmul(A_shard, [B], 1, group_name)
++        torch.ops.symm_mem.fused_matmul_reduce_scatter(A, B, "sum", 1, group_name)
++        calls = self._sdma_calls("fused_all_gather_matmul")
++        graph = graph_cls()
++        with device_module.graph(graph):
++            ag_1, (mm_1,) = torch.ops.symm_mem.fused_all_gather_matmul(
++                A_shard, [B], 1, group_name
++            )
++            rs_1 = torch.ops.symm_mem.fused_matmul_reduce_scatter(
++                A, B, "sum", 1, group_name
++            )
++        self.assertEqual(self._sdma_calls("fused_all_gather_matmul") - calls, 1)
++
++        for _ in range(5):
++            A_shard.copy_(torch.randn_like(A_shard))
++            A.copy_(torch.randn_like(A))
++            graph.replay()
++            ag_0, (mm_0,) = _fused_all_gather_matmul_fallback(
++                A_shard.float(), [B.float()], gather_dim=1, group_name=group_name
++            )
++            rs_0 = _fused_matmul_reduce_scatter_fallback(
++                A.float(), B.float(), "sum", scatter_dim=1, group_name=group_name
++            )
++            torch.testing.assert_close(ag_1.float(), ag_0, rtol=0, atol=0)
++            self._assert_close_to_fp32(mm_1, mm_0)
++            self._assert_close_to_fp32(rs_1, rs_0)
++
++    @skip_if_lt_x_gpu(4)
++    @mock.patch.dict(os.environ, _ROCM_SDMA_ENV)
++    @_each_inbox
++    def test_two_process_groups(self) -> None:
++        """Calls alternate between the whole group and halves of it."""
++        self._init_process()
++        half = self.world_size // 2
++        halves = [
++            dist.new_group(list(range(i * half, (i + 1) * half))) for i in range(2)
++        ]
++        mine = halves[self.rank // half]
++        for group in [dist.group.WORLD, mine, dist.group.WORLD, mine]:
++            A_shard = torch.randn(1, 128, 256, device=device_type, dtype=torch.bfloat16)
++            B = torch.randn(256, 64, device=device_type, dtype=torch.bfloat16)
++            ag_1, (mm_1,) = torch.ops.symm_mem.fused_all_gather_matmul(
++                A_shard, [B], 1, group.group_name
++            )
++            ag_0, (mm_0,) = _fused_all_gather_matmul_fallback(
++                A_shard.float(), [B.float()], gather_dim=1, group_name=group.group_name
++            )
++            torch.testing.assert_close(ag_1.float(), ag_0, rtol=0, atol=0)
++            self._assert_close_to_fp32(mm_1, mm_0)
++
++    @skip_if_lt_x_gpu(2)
++    @mock.patch.dict(
++        os.environ,
++        {
++            **_ROCM_SDMA_ENV,
++            "TORCH_SYMM_MEM_ROCM_SDMA_ON_TIMEOUT": "raise",
++            "TORCH_SYMM_MEM_ROCM_SDMA_TIMEOUT_S": "2",
++            "TORCH_SYMM_MEM_ROCM_SDMA_CHUNKS": "2",
++        },
++    )
++    def test_lost_flag_is_reported(self) -> None:
++        """A flag that never lands ends its wait after the timeout and is reported."""
++        from torch.distributed._symmetric_memory import _rocm_sdma
++
++        self._init_process()
++        group_name = dist.group.WORLD.group_name
++        A_shard = torch.randn(256, 128, device=device_type, dtype=torch.bfloat16)
++        B = torch.randn(128, 64, device=device_type, dtype=torch.bfloat16)
++        torch.ops.symm_mem.fused_all_gather_matmul(
++            A_shard, [B], 0, group_name, return_A=False
++        )
++        device_module.synchronize()
++        if self.rank == 0:
++            # Piece 1 of rank 0's next call loses its flag write to its first
++            # peer, rank 1.
++            _rocm_sdma.debug_drop_flag(1, 0)
++        torch.ops.symm_mem.fused_all_gather_matmul(
++            A_shard, [B], 0, group_name, return_A=False
++        )
++        device_module.synchronize()
++        dist.barrier()
++        if self.rank == 1:
++            with self.assertRaisesRegex(
++                RuntimeError, r"piece 1: flag words \[0\] never set"
++            ):
++                _rocm_sdma.raise_if_failed()
++        else:
++            _rocm_sdma.raise_if_failed()
++
++    def _all_four_ops(self, group) -> None:
++        """One call of each op that takes the SDMA path, checked against the fallbacks."""
++        rows, N, K = 256, 64, 128
++        group_name, world = group.group_name, group.size()
++        x = torch.randn(rows, K, device=device_type, dtype=torch.bfloat16)
++        X = torch.randn(rows * world, K, device=device_type, dtype=torch.bfloat16)
++        W = torch.randn(K, N, device=device_type, dtype=torch.bfloat16)
++        xq, xs = self._fp8(rows, K), self._scales(rows, 1)
++        Xq, Xs = self._fp8(rows * world, K), self._scales(rows * world, 1)
++        Wq, Ws = self._fp8(N, K).T, self._scales(1, N)
++        scaled = dict(
++            group_name=group_name,
++            biases=[None],
++            result_scales=[None],
++            out_dtypes=[torch.bfloat16],
++            use_fast_accum=[False],
++        )
++
++        _, (ag,) = torch.ops.symm_mem.fused_all_gather_matmul(x, [W], 0, group_name)
++        _, (ag_ref,) = _fused_all_gather_matmul_fallback(
++            x.float(), [W.float()], gather_dim=0, group_name=group_name
++        )
++        self._assert_close_to_fp32(ag, ag_ref)
++        rs = torch.ops.symm_mem.fused_matmul_reduce_scatter(X, W, "sum", 0, group_name)
++        rs_ref = _fused_matmul_reduce_scatter_fallback(
++            X.float(), W.float(), "sum", scatter_dim=0, group_name=group_name
++        )
++        self._assert_close_to_fp32(rs, rs_ref)
++        _, (ag8,) = torch.ops.symm_mem.fused_all_gather_scaled_matmul(
++            xq, [Wq], xs, [Ws], gather_dim=0, **scaled
++        )
++        _, (ag8_ref,) = _fused_all_gather_scaled_matmul_fallback(
++            xq, [Wq], xs, [Ws], gather_dim=0, **scaled
++        )
++        self._assert_close_scaled(ag8, ag8_ref)
++        rs8 = torch.ops.symm_mem.fused_scaled_matmul_reduce_scatter(
++            Xq, Wq, Xs, Ws, "sum", 0, 0, group_name, [rows * world, N],
++            out_dtype=torch.bfloat16,
++        )
++        rs8_ref = _fused_scaled_matmul_reduce_scatter_fallback(
++            Xq, Wq, Xs, Ws, "sum", 0, 0, group_name, [rows * world, N],
++            out_dtype=torch.bfloat16,
++        )
++        self._assert_close_to_fp32(rs8, rs8_ref)
++
++    @skip_if_lt_x_gpu(2)
++    @mock.patch.dict(
++        os.environ, {**_ROCM_SDMA_ENV, "TORCH_SYMM_MEM_ROCM_SDMA_INBOX": "ipc"}
++    )
++    def test_ipc_inbox_never_rendezvous(self) -> None:
++        """With the ipc inbox, the SDMA path (setting up a new group included) allocates no
++        symmetric memory."""
++        self._init_process()
++        group = dist.new_group(list(range(self.world_size)))
++        calls = dict(_rocm_sdma_num_calls())
++
++        def refuse(*args, **kwargs):
++            raise AssertionError("the SDMA path rendezvoused symmetric memory")
++
++        # The fallbacks the results are checked against allocate no symmetric memory either.
++        with (
++            mock.patch.object(symm_mem, "rendezvous", refuse),
++            mock.patch.object(symm_mem, "get_symm_mem_workspace", refuse),
++        ):
++            self._all_four_ops(group)
++            device_module.synchronize()
++        for op, n in _rocm_sdma_num_calls().items():
++            self.assertEqual(n - calls[op], 1, op)
++
++    @skip_if_lt_x_gpu(2)
++    @mock.patch.dict(
++        os.environ, {**_ROCM_SDMA_ENV, "TORCH_SYMM_MEM_ROCM_SDMA_INBOX": "ipc"}
++    )
++    def test_ipc_inbox_grows(self) -> None:
++        """A call larger than the inbox grows it; calls of either size stay right after."""
++        from torch.distributed._symmetric_memory import _rocm_sdma
++
++        self._init_process()
++        group_name = dist.new_group(list(range(self.world_size))).group_name
++        sizes = []
++        for rows in [128, 1024, 128, 1024]:
++            A_shard = torch.randn(rows, 256, device=device_type, dtype=torch.bfloat16)
++            B = torch.randn(256, 64, device=device_type, dtype=torch.bfloat16)
++            ag_1, (mm_1,) = torch.ops.symm_mem.fused_all_gather_matmul(
++                A_shard, [B], 0, group_name
++            )
++            ag_0, (mm_0,) = _fused_all_gather_matmul_fallback(
++                A_shard.float(), [B.float()], gather_dim=0, group_name=group_name
++            )
++            torch.testing.assert_close(ag_1.float(), ag_0, rtol=0, atol=0)
++            self._assert_close_to_fp32(mm_1, mm_0)
++            sizes.append(_rocm_sdma._ipc_workspaces[group_name].size)
++        self.assertLess(sizes[0], sizes[1])
++        self.assertEqual(sizes[1:], [sizes[1]] * 3)
++
++    @skip_if_lt_x_gpu(2)
++    @mock.patch.dict(
++        os.environ,
++        {
++            **_ROCM_SDMA_ENV,
++            "TORCH_SYMM_MEM_ROCM_SDMA_INBOX": "ipc",
++            "TORCH_SYMM_MEM_ROCM_SDMA_ON_TIMEOUT": "raise",
++            "TORCH_SYMM_MEM_ROCM_SDMA_TIMEOUT_S": "1",
++        },
++    )
++    def test_barrier_timeout_is_reported(self) -> None:
++        """A rank that does not reach a call's barrier in time is reported; once it makes the call,
++        the ranks' barriers agree again."""
++        from torch.distributed._symmetric_memory import _rocm_sdma
++
++        self._init_process()
++        group_name = dist.group.WORLD.group_name
++        A_shard = torch.randn(256, 128, device=device_type, dtype=torch.bfloat16)
++        B = torch.randn(128, 64, device=device_type, dtype=torch.bfloat16)
++
++        def call():
++            out = torch.ops.symm_mem.fused_all_gather_matmul(
++                A_shard, [B], 0, group_name, return_A=False
++            )[1][0]
++            device_module.synchronize()
++            return out
++
++        call()
++        _rocm_sdma.raise_if_failed()
++        if self.rank != 1:
++            call()
++        dist.barrier()
++        if self.rank == 1:
++            # Late: its peers' pieces of the call were cleared from its inbox, so its own flag
++            # waits time out.
++            call()
++            with self.assertRaisesRegex(RuntimeError, "never set"):
++                _rocm_sdma.raise_if_failed()
++        else:
++            with self.assertRaisesRegex(
++                RuntimeError, r"group ranks \[1\] did not reach its barrier within 3 s"
++            ):
++                _rocm_sdma.raise_if_failed()
++        dist.barrier()
++        for _ in range(2):
++            out_1 = call()
++            _, (out_0,) = _fused_all_gather_matmul_fallback(
++                A_shard.float(), [B.float()], gather_dim=0, group_name=group_name
++            )
++            self._assert_close_to_fp32(out_1, out_0)
++        _rocm_sdma.raise_if_failed()
++
++    def test_transport_version(self) -> None:
++        """The loaded transport is the one this module was written for."""
++        from torch.distributed._symmetric_memory import _rocm_sdma
++
++        self.assertEqual(_rocm_sdma._load().rsdma_abi_version(), _rocm_sdma.ABI_VERSION)
++
++    def _raise_in_bmm(self, call: int):
++        """On rank 0, torch.bmm raises on its `call`-th call (from 0); other ranks run it."""
++        bmm, calls = torch.bmm, [0]
++
++        def fail(*args, **kwargs):
++            calls[0] += 1
++            if self.rank == 0 and calls[0] == call + 1:
++                raise RuntimeError("injected")
++            return bmm(*args, **kwargs)
++
++        return mock.patch.object(torch, "bmm", fail)
++
++    @skip_if_lt_x_gpu(2)
++    @parametrize("op", ["all_gather", "reduce_scatter"])
++    @mock.patch.dict(
++        os.environ,
++        {
++            **_ROCM_SDMA_ENV,
++            "TORCH_SYMM_MEM_ROCM_SDMA_ON_TIMEOUT": "raise",
++            "TORCH_SYMM_MEM_ROCM_SDMA_TIMEOUT_S": "2",
++            "TORCH_SYMM_MEM_ROCM_SDMA_CHUNKS": "2",
++        },
++    )
++    def test_exception_mid_call(self, op: str) -> None:
++        """An exception on one rank between its pushes leaves no copy waiting: the rank raises,
++        its peers' waits for what it never sent end at once and are reported, and the next calls
++        are right."""
++        from torch.distributed._symmetric_memory import _rocm_sdma
++
++        self._init_process()
++        group_name = dist.group.WORLD.group_name
++        A_shard = torch.randn(256, 128, device=device_type, dtype=torch.bfloat16)
++        A = torch.randn(256 * self.world_size, 128, device=device_type, dtype=torch.bfloat16)
++        B = torch.randn(128, 64, device=device_type, dtype=torch.bfloat16)
++
++        def call():
++            if op == "all_gather":
++                return torch.ops.symm_mem.fused_all_gather_matmul(
++                    A_shard, [B], 0, group_name, return_A=False
++                )[1][0]
++            return torch.ops.symm_mem.fused_matmul_reduce_scatter(A, B, "sum", 0, group_name)
++
++        call()
++        device_module.synchronize()
++        _rocm_sdma.raise_if_failed()
++        # Rank 0 raises before its second piece's matmul: for the reduce-scatter, before it
++        # releases that piece's pushes.
++        start = time.monotonic()
++        with self._raise_in_bmm(1):
++            if self.rank == 0:
++                with self.assertRaisesRegex(RuntimeError, "injected"):
++                    call()
++            else:
++                call()
++        device_module.synchronize()
++        self.assertLess(time.monotonic() - start, 2.0)
++        dist.barrier()
++        self.assertIsNone(_rocm_sdma._broken)
++        if self.rank != 0 and op == "reduce_scatter":
++            with self.assertRaisesRegex(
++                RuntimeError, r"flag words \[0\] came from ranks that abandoned the call"
++            ):
++                _rocm_sdma.raise_if_failed()
++        else:
++            # The all-gather's pushes were all released before the exception.
++            try:
++                _rocm_sdma.raise_if_failed()
++            except RuntimeError as e:
++                self.assertIn("abandoned", str(e))
++        for _ in range(2):
++            out_1 = call()
++            if op == "all_gather":
++                _, (out_0,) = _fused_all_gather_matmul_fallback(
++                    A_shard.float(), [B.float()], gather_dim=0, group_name=group_name
++                )
++            else:
++                out_0 = _fused_matmul_reduce_scatter_fallback(
++                    A.float(), B.float(), "sum", scatter_dim=0, group_name=group_name
++                )
++            self._assert_close_to_fp32(out_1, out_0)
++        _rocm_sdma.raise_if_failed()
++
++    def _assert_close_scaled(self, actual, expected) -> None:
++        # Each piece's _scaled_mm against one over the whole input: the same
++        # rows, possibly another kernel. An fp8 result may differ by its
++        # rounding (3 mantissa bits).
++        rtol = 0.13 if actual.element_size() == 1 else 2e-2
++        scale = expected.float().abs().max().item()
++        torch.testing.assert_close(
++            actual.float(), expected.float(), rtol=rtol, atol=1e-2 * scale
++        )
++
++    def _fp8(self, *shape) -> torch.Tensor:
++        return torch.randn(*shape, device=device_type).to(e4m3_type)
++
++    def _scales(self, *shape) -> torch.Tensor:
++        # Unlike constant scales, these tell a misplaced scale row apart.
++        return torch.rand(*shape, device=device_type) + 0.5
++
++    def _all_gather_scaled(self, op, A_shard, Bs, A_scale, B_scales, gather_dim, out_dtypes):
++        return op(
++            A_shard,
++            Bs,
++            A_scale,
++            B_scales,
++            gather_dim=gather_dim,
++            group_name=dist.group.WORLD.group_name,
++            biases=[None] * len(Bs),
++            result_scales=[None] * len(Bs),
++            out_dtypes=out_dtypes,
++            use_fast_accum=[False] * len(Bs),
++        )
++
++    @skip_if_lt_x_gpu(2)
++    @parametrize("gather_dim", [0, 1])
++    @parametrize(
++        "scale_mode", ["tensor-wise", "row-wise-replicated", "row-wise-sharded"]
++    )
++    @mock.patch.dict(os.environ, _ROCM_SDMA_ENV)
++    @_each_inbox
++    def test_fused_all_gather_scaled_matmul(
++        self, gather_dim: int, scale_mode: str
++    ) -> None:
++        self._init_process()
++        BATCH, M, N, K = 8, 64, 32, 64
++        leading_dims = [BATCH, M]
++        leading_dims[gather_dim] //= self.world_size
++        A_shard = self._fp8(*leading_dims, K)
++        Bs = [self._fp8(N, K).T for _ in range(3)]
++        if scale_mode == "tensor-wise":
++            A_scale = self._scales(())
++            B_scales = [self._scales(()) for _ in Bs]
++            out_dtypes = [None, torch.bfloat16, torch.float32]
++        else:
++            if scale_mode == "row-wise-sharded":
++                A_scale = self._scales(*leading_dims, 1)
++            else:
++                # The same full scales on every rank.
++                torch.manual_seed(0)
++                A_scale = self._scales(BATCH, M, 1)
++            B_scales = [self._scales(1, N) for _ in Bs]
++            out_dtypes = [torch.bfloat16] * 3
++
++        calls = self._sdma_calls("fused_all_gather_scaled_matmul")
++        ag_0, mm_0 = self._all_gather_scaled(
++            _fused_all_gather_scaled_matmul_fallback,
++            A_shard, Bs, A_scale, B_scales, gather_dim, out_dtypes,
++        )
++        ag_1, mm_1 = self._all_gather_scaled(
++            torch.ops.symm_mem.fused_all_gather_scaled_matmul,
++            A_shard, Bs, A_scale, B_scales, gather_dim, out_dtypes,
++        )
++
++        self.assertEqual(
++            self._sdma_calls("fused_all_gather_scaled_matmul") - calls, 1
++        )
++        self.assertEqual(ag_1.view(torch.uint8), ag_0.view(torch.uint8))
++        self.assertEqual(ag_1.stride(), ag_0.stride())
++        for out_1, out_0 in zip(mm_1, mm_0):
++            self.assertEqual(out_1.dtype, out_0.dtype)
++            self.assertEqual(out_1.stride(), out_0.stride())
++            self._assert_close_scaled(out_1, out_0)
++
++    @skip_if_lt_x_gpu(2)
++    @parametrize("chunks", [1, 3, 8])
++    def test_scaled_chunks(self, chunks: int) -> None:
++        """Row-wise scales with several pieces per rank, some of them not 16-byte
++        aligned (15-row pieces)."""
++        self._init_process()
++        group_name = dist.group.WORLD.group_name
++        rows, N, K = 120, 64, 128
++        A_shard = self._fp8(rows, K)
++        A_shard_scale = self._scales(rows, 1)
++        A = self._fp8(rows * self.world_size, K)
++        A_scale = self._scales(rows * self.world_size, 1)
++        B = self._fp8(N, K).T
++        B_scale = self._scales(1, N)
++
++        env = {**_ROCM_SDMA_ENV, "TORCH_SYMM_MEM_ROCM_SDMA_CHUNKS": str(chunks)}
++        with mock.patch.dict(os.environ, env):
++            ag_1, (mm_1,) = self._all_gather_scaled(
++                torch.ops.symm_mem.fused_all_gather_scaled_matmul,
++                A_shard, [B], A_shard_scale, [B_scale], 0, [torch.bfloat16],
++            )
++            rs_1 = torch.ops.symm_mem.fused_scaled_matmul_reduce_scatter(
++                A, B, A_scale, B_scale, "sum", 0, 0, group_name,
++                [rows * self.world_size, N], out_dtype=torch.bfloat16,
++            )
++        ag_0, (mm_0,) = self._all_gather_scaled(
++            _fused_all_gather_scaled_matmul_fallback,
++            A_shard, [B], A_shard_scale, [B_scale], 0, [torch.bfloat16],
++        )
++        rs_0 = _fused_scaled_matmul_reduce_scatter_fallback(
++            A, B, A_scale, B_scale, "sum", 0, 0, group_name,
++            [rows * self.world_size, N], out_dtype=torch.bfloat16,
++        )
++
++        self.assertEqual(ag_1.view(torch.uint8), ag_0.view(torch.uint8))
++        self._assert_close_to_fp32(mm_1, mm_0)
++        self._assert_close_to_fp32(rs_1, rs_0)
++
++    @skip_if_lt_x_gpu(2)
++    @parametrize("scatter_dim", [0, 1])
++    @parametrize("rowwise", [True, False])
++    @mock.patch.dict(os.environ, _ROCM_SDMA_ENV)
++    @_each_inbox
++    def test_fused_scaled_matmul_reduce_scatter(
++        self, scatter_dim: int, rowwise: bool
++    ) -> None:
++        self._init_process()
++        # Row-wise scaling outputs bf16 only on ROCm; the fp32 output is
++        # tested with tensor-wise scales.
++        out_dtype = torch.bfloat16 if rowwise else torch.float32
++        BATCH, M, N, K = 8, 64, 32, 256
++        group_name = dist.group.WORLD.group_name
++        A = self._fp8(BATCH, M, K)
++        B = self._fp8(N, K).T
++        if rowwise:
++            A_scale, B_scale = self._scales(BATCH, M, 1), self._scales(1, N)
++        else:
++            A_scale, B_scale = self._scales(()), self._scales(())
++        output_shape = [BATCH, M, N]
++
++        calls = self._sdma_calls("fused_scaled_matmul_reduce_scatter")
++        output_1 = torch.ops.symm_mem.fused_scaled_matmul_reduce_scatter(
++            A, B, A_scale, B_scale, "avg", scatter_dim, scatter_dim, group_name,
++            output_shape, out_dtype=out_dtype,
++        )
++        output_0 = _fused_scaled_matmul_reduce_scatter_fallback(
++            A, B, A_scale, B_scale, "avg", scatter_dim, scatter_dim, group_name,
++            output_shape, out_dtype=out_dtype,
++        )
++
++        self.assertEqual(
++            self._sdma_calls("fused_scaled_matmul_reduce_scatter") - calls, 1
++        )
++        self.assertEqual(output_1.dtype, out_dtype)
++        self.assertEqual(output_1.shape, output_0.shape)
++        self.assertEqual(output_1.stride(), output_0.stride())
++        self._assert_close_to_fp32(output_1, output_0)
++
++    @skip_if_lt_x_gpu(2)
++    @mock.patch.dict(os.environ, _ROCM_SDMA_ENV)
++    def test_fused_scaled_matmul_reduce_scatter_flattened_A(self) -> None:
++        """A flattened from a 3D output's leading dims, as inductor's async-TP
++        pass passes it to _scaled_mm. Scattering the output's dim 0 takes this
++        path; another dim is left to the default path."""
++        self._init_process()
++        BATCH, M, N, K = 8, 64, 32, 256
++        group_name = dist.group.WORLD.group_name
++        A = self._fp8(BATCH * M, K)
++        B = self._fp8(N, K).T
++        A_scale, B_scale = self._scales(BATCH * M, 1), self._scales(1, N)
++        op = torch.ops.symm_mem.fused_scaled_matmul_reduce_scatter
++
++        calls = self._sdma_calls("fused_scaled_matmul_reduce_scatter")
++        output_1 = op(
++            A, B, A_scale, B_scale, "sum", 0, 0, group_name, [BATCH, M, N],
++            out_dtype=torch.bfloat16,
++        )
++        self.assertEqual(
++            self._sdma_calls("fused_scaled_matmul_reduce_scatter") - calls, 1
++        )
++        output_0 = _fused_scaled_matmul_reduce_scatter_fallback(
++            A, B, A_scale, B_scale, "sum", 0, 0, group_name, [BATCH, M, N],
++            out_dtype=torch.bfloat16,
++        )
++        self.assertEqual(output_1.shape, output_0.shape)
++        self._assert_close_to_fp32(output_1, output_0)
++
++        op(
++            A, B, A_scale, B_scale, "sum", 1, 0, group_name, [BATCH, M, N],
++            out_dtype=torch.bfloat16,
++        )
++        self.assertEqual(
++            self._sdma_calls("fused_scaled_matmul_reduce_scatter") - calls, 1
++        )
++
++    @skip_if_lt_x_gpu(2)
++    @mock.patch.dict(
++        os.environ, {**_ROCM_SDMA_ENV, "TORCH_SYMM_MEM_ROCM_SDMA_CHUNKS": "4"}
++    )
++    @_each_inbox
++    def test_deterministic(self) -> None:
++        """Reruns of all four ops are bitwise equal."""
++        self._init_process()
++        group_name = dist.group.WORLD.group_name
++        rows, N, K = 512, 256, 512
++        world = self.world_size
++        x = torch.randn(rows, K, device=device_type, dtype=torch.bfloat16)
++        X = torch.randn(rows * world, K, device=device_type, dtype=torch.bfloat16)
++        W = torch.randn(K, N, device=device_type, dtype=torch.bfloat16)
++        xq, xs = self._fp8(rows, K), self._scales(rows, 1)
++        Xq, Xs = self._fp8(rows * world, K), self._scales(rows * world, 1)
++        Wq, Ws = self._fp8(N, K).T, self._scales(1, N)
++
++        def run():
++            _, (ag,) = torch.ops.symm_mem.fused_all_gather_matmul(
++                x, [W], 0, group_name, return_A=False
++            )
++            rs = torch.ops.symm_mem.fused_matmul_reduce_scatter(
++                X, W, "sum", 0, group_name
++            )
++            _, (ag_fp8,) = self._all_gather_scaled(
++                torch.ops.symm_mem.fused_all_gather_scaled_matmul,
++                xq, [Wq], xs, [Ws], 0, [torch.bfloat16],
++            )
++            rs_fp8 = torch.ops.symm_mem.fused_scaled_matmul_reduce_scatter(
++                Xq, Wq, Xs, Ws, "sum", 0, 0, group_name, [rows * world, N],
++                out_dtype=torch.bfloat16,
++            )
++            return [ag, rs, ag_fp8, rs_fp8]
++
++        first = run()
++        for _ in range(3):
++            for out, ref in zip(run(), first):
++                torch.testing.assert_close(out, ref, rtol=0, atol=0)
++
++    @skip_if_lt_x_gpu(2)
++    @mock.patch.dict(os.environ, _ROCM_SDMA_ENV)
++    @_each_inbox
++    def test_graph_capture_scaled(self) -> None:
++        """The scaled ops captured and replayed, row-wise scales gathered with A."""
++        self._init_process()
++        group_name = dist.group.WORLD.group_name
++        rows, N, K = 256, 96, 128
++        world = self.world_size
++        xq, xs = self._fp8(rows, K), self._scales(rows, 1)
++        Xq, Xs = self._fp8(rows * world, K), self._scales(rows * world, 1)
++        Wq, Ws = self._fp8(N, K).T, self._scales(1, N)
++
++        def run(ag_op, rs_op, out_dtype):
++            ag, (mm,) = self._all_gather_scaled(
++                ag_op, xq, [Wq], xs, [Ws], 0, [out_dtype]
++            )
++            rs = rs_op(
++                Xq, Wq, Xs, Ws, "sum", 0, 0, group_name, [rows * world, N],
++                out_dtype=out_dtype,
++            )
++            return ag, mm, rs
++
++        sdma_ops = (
++            torch.ops.symm_mem.fused_all_gather_scaled_matmul,
++            torch.ops.symm_mem.fused_scaled_matmul_reduce_scatter,
++        )
++        # Eager calls with the same shapes size the workspace, which cannot grow
++        # during capture.
++        run(*sdma_ops, torch.bfloat16)
++        calls = self._sdma_calls("fused_scaled_matmul_reduce_scatter")
++        graph = graph_cls()
++        with device_module.graph(graph):
++            ag_1, mm_1, rs_1 = run(*sdma_ops, torch.bfloat16)
++        self.assertEqual(
++            self._sdma_calls("fused_scaled_matmul_reduce_scatter") - calls, 1
++        )
++
++        for _ in range(3):
++            for t in (xq, Xq):
++                t.copy_(self._fp8(*t.shape))
++            for t in (xs, Xs):
++                t.copy_(self._scales(*t.shape))
++            graph.replay()
++            ag_0, mm_0, rs_0 = run(
++                _fused_all_gather_scaled_matmul_fallback,
++                _fused_scaled_matmul_reduce_scatter_fallback,
++                torch.bfloat16,
++            )
++            self.assertEqual(ag_1.view(torch.uint8), ag_0.view(torch.uint8))
++            self._assert_close_to_fp32(mm_1, mm_0)
++            self._assert_close_to_fp32(rs_1, rs_0)
++
++
+ # [READ ME FIRST]
+ # The `SymmMemEmptySetDeviceTest` suite parameterizes whether user sets the
+ # device before calling symm_mem.empty.  Either way should work.
+diff --git a/torch/distributed/_symmetric_memory/__init__.py b/torch/distributed/_symmetric_memory/__init__.py
+index c1630628adb..778d3d796a7 100644
+--- a/torch/distributed/_symmetric_memory/__init__.py
++++ b/torch/distributed/_symmetric_memory/__init__.py
+@@ -981,6 +981,16 @@ def _fused_all_gather_matmul(
+         )
+         return A.view(*leading_dims, -1), [out.view(*leading_dims, -1)]
+ 
++    if _should_use_rocm_sdma():
++        from torch.distributed._symmetric_memory import _rocm_sdma
++
++        if _rocm_sdma.should_use_all_gather_matmul(A_shard, Bs, gather_dim, group_name):
++            with torch.profiler.record_function("fused_all_gather_matmul"):
++                return _rocm_sdma.fused_all_gather_matmul(
++                    A_shard, Bs, gather_dim, group_name, return_A=return_A
++                )
++        _rocm_sdma.warn_default_path("fused_all_gather_matmul")
++
+     if _should_use_multimem_all_gather_matmul(
+         A_shard, gather_dim, group_name, return_A
+     ):
+@@ -1000,6 +1010,16 @@ def _fused_all_gather_matmul(
+         )
+ 
+ 
++def _should_use_rocm_sdma() -> bool:
++    # Opt-in: on ROCm, the fused all-gather + matmul and matmul + reduce-scatter
++    # (and their scaled variants) move data on SDMA copy engines (see
++    # _rocm_sdma.py), for the cases _rocm_sdma.should_use_* accept.
++    return (
++        torch.version.hip is not None
++        and os.environ.get("TORCH_SYMM_MEM_ENABLE_ROCM_SDMA") == "1"
++    )
++
++
+ # Each 256-row M tile of the ROCm _async_input_mm waits on one chunk's signal,
+ # so each rank's chunk must be a whole number of tiles.
+ _ROCM_ASYNC_MM_TILE_M = 256
+@@ -1335,6 +1355,27 @@ def _fused_all_gather_scaled_matmul(
+             use_fast_accum,
+         )
+ 
++    if _should_use_rocm_sdma():
++        from torch.distributed._symmetric_memory import _rocm_sdma
++
++        if _rocm_sdma.should_use_all_gather_scaled_matmul(
++            A_shard, Bs, A_scale, gather_dim, group_name
++        ):
++            with torch.profiler.record_function("fused_all_gather_scaled_matmul"):
++                return _rocm_sdma.fused_all_gather_scaled_matmul(
++                    A_shard,
++                    Bs,
++                    A_scale,
++                    B_scales,
++                    gather_dim,
++                    group_name,
++                    biases,
++                    result_scales,
++                    out_dtypes,
++                    use_fast_accum,
++                )
++        _rocm_sdma.warn_default_path("fused_all_gather_scaled_matmul")
++
+     with torch.profiler.record_function("fused_all_gather_scaled_matmul"):
+         A, res = _fused_all_gather_matmul_impl(
+             torch.ops.aten._scaled_mm.out,
+@@ -1413,6 +1454,18 @@ def _fused_matmul_reduce_scatter(
+             A, B, reduce_op, scatter_dim, group_name
+         )
+ 
++    if _should_use_rocm_sdma():
++        from torch.distributed._symmetric_memory import _rocm_sdma
++
++        if _rocm_sdma.should_use_matmul_reduce_scatter(
++            A, B, reduce_op, scatter_dim, group_name
++        ):
++            with torch.profiler.record_function("fused_matmul_reduce_scatter"):
++                return _rocm_sdma.fused_matmul_reduce_scatter(
++                    A, B, reduce_op, scatter_dim, group_name
++                )
++        _rocm_sdma.warn_default_path("fused_matmul_reduce_scatter")
++
+     with torch.profiler.record_function("fused_matmul_reduce_scatter"):
+         return _fused_matmul_reduce_scatter_impl(
+             mm_out_op=torch.ops.aten.mm.out,
+@@ -1560,6 +1613,38 @@ def _fused_scaled_matmul_reduce_scatter(
+             out_dtype,
+             use_fast_accum,
+         )
++
++    if _should_use_rocm_sdma():
++        from torch.distributed._symmetric_memory import _rocm_sdma
++
++        if _rocm_sdma.should_use_scaled_matmul_reduce_scatter(
++            A,
++            B,
++            A_scale,
++            reduce_op,
++            orig_scatter_dim,
++            scatter_dim_after_maybe_reshape,
++            group_name,
++            output_shape,
++            out_dtype,
++        ):
++            with torch.profiler.record_function("fused_scaled_matmul_reduce_scatter"):
++                return _rocm_sdma.fused_scaled_matmul_reduce_scatter(
++                    A,
++                    B,
++                    A_scale,
++                    B_scale,
++                    reduce_op,
++                    scatter_dim_after_maybe_reshape,
++                    group_name,
++                    output_shape,
++                    bias,
++                    result_scale,
++                    out_dtype,
++                    use_fast_accum,
++                )
++        _rocm_sdma.warn_default_path("fused_scaled_matmul_reduce_scatter")
++
+     with torch.profiler.record_function("fused_scaled_matmul_reduce_scatter"):
+         return _fused_scaled_matmul_reduce_scatter_impl(
+             mm_out_op=torch.ops.aten._scaled_mm.out,
+diff --git a/torch/distributed/_symmetric_memory/_rocm_sdma.hip b/torch/distributed/_symmetric_memory/_rocm_sdma.hip
+new file mode 100644
+index 00000000000..29e5f758ad6
+--- /dev/null
++++ b/torch/distributed/_symmetric_memory/_rocm_sdma.hip
+@@ -0,0 +1,797 @@
++// SDMA transport for the ROCm path of
++// torch.ops.symm_mem.fused_all_gather_matmul and fused_matmul_reduce_scatter
++// (see _rocm_sdma.py). Built on first use with torch.utils.cpp_extension and
++// called through ctypes.
++//
++// Every copy is issued by the sending rank on its own SDMA engines and names
++// the local GPU on both sides: peers' inboxes are mapped in this process for
++// the local GPU. A call's pieces are pushed into every peer's inbox, one engine
++// per peer, all peers at once, queued in order on each engine. Once a peer's
++// copies of a piece land, a 4-byte write on a spare engine sets this rank's own
++// flag word for that piece at the peer (one word per sender, so no two engines
++// write the same word); on the data engines, a flag write that waits for its
++// piece would stall the next piece behind it.
++// Every data copy also waits for a trigger signal that a one-thread kernel
++// releases on the compute stream, so no copy starts before the stream reaches
++// that point.
++//
++// The host side of a call, arming its slot of signals and issuing its copies,
++// is a plan. An eager call runs its plan at once. A call captured into a graph
++// enqueues its plan as a host-function node, so every replay arms and issues
++// the copies when the stream reaches the call; the node only makes ROCr calls,
++// no HIP ones.
++//
++// The compute stream waits for a piece's flags with a one-thread kernel whose
++// wait is bounded: flags that never land are recorded in host-mapped memory
++// (rsdma_peek_error / rsdma_take_error), and the stream moves on. A plan that
++// fails inside a host-function node is recorded the same way.
++//
++// Inboxes and barrier words are plain device memory, mapped in peers' processes
++// with hipIpc handles (rsdma_ipc_alloc, rsdma_ipc_open), so the transport never
++// needs a symmetric-memory rendezvous. A barrier (rsdma_barrier) is a one-thread
++// kernel: it writes the barrier's epoch into every rank's arrival word for this
++// rank, then waits, bounded like a flag wait, until every rank's word at this
++// rank reaches it.
++//
++// No copy is left waiting when a call is abandoned or the process ends:
++// rsdma_drain (on an exception in a call, before the watchdog aborts, at exit,
++// and on SIGTERM) sets the word every flag write copies to 2, releases every
++// trigger and waits, bounded, for the copies. Peers' waits see 2 and fail at
++// once instead of timing out.
++//
++// Functions return 0 on success and a negative code otherwise.
++#include <hip/hip_runtime.h>
++#include <hsa/hsa.h>
++#include <hsa/hsa_ext_amd.h>
++
++#include <semaphore.h>
++#include <signal.h>
++
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <thread>
++#include <vector>
++
++// A bounded flag wait that ran out of time, or a captured plan that failed,
++// written into host-visible memory.
++struct RsdmaError {
++  unsigned long long count; // failures since the last rsdma_take_error
++  // First one, a wait: bit i set if flag word i never read 1.
++  unsigned long long missing;
++  int piece; // first one: piece (-1 for a plan, -2 for a barrier) and call id
++  int call;
++  // First one: 0 for a wait that ran out of time (`missing` is the flag words,
++  // or for a barrier the ranks, never set), 1 for one whose flags came from
++  // senders that abandoned the call (`missing` is those words), else the failed
++  // plan's return code.
++  int status;
++};
++
++extern "C" int rsdma_drain(double seconds, int reset);
++
++namespace {
++
++struct Gpu {
++  hsa_agent_t agent;
++  uint32_t bus;
++};
++
++constexpr int kTriggers = 16; // per slot: one per piece at most
++
++struct Slot {
++  hsa_signal_t trigger[kTriggers];
++  volatile hsa_signal_value_t* trigger_value[kTriggers];
++  std::vector<hsa_signal_t> data; // one per data copy of a call
++  std::vector<hsa_signal_t> flag; // one per flag write of a call
++  int armed_data = 0; // what the last call on this slot used
++  int armed_flags = 0;
++};
++
++// Copy j to peer i is dst[i * m + j] <- src[i * m + j], bytes[j] bytes, on
++// engines[i] once trigger k is released; then, once peer i's m copies have
++// landed, the word at g_one goes to flag_dst[i] on the spare engine
++// engines[n].
++struct Push {
++  int k, n, m;
++  std::vector<uint64_t> bytes, dst, src, flag_dst;
++  std::vector<int> engines;
++};
++
++struct Plan {
++  int slot, n_data, n_flags, call;
++  double seconds; // how long to wait for the slot's previous copies
++  std::vector<Push> pushes; // push p is piece p of the call
++};
++
++std::vector<Gpu> g_gpus;
++std::vector<Slot> g_slots; // sized once by rsdma_init; never reallocated
++hsa_agent_t g_local;
++RsdmaError* g_error = nullptr; // host-mapped
++int* g_scratch = nullptr; // device word that a dropped flag write goes to
++// Device word every flag write copies: 1, or 2 once drained.
++int* g_one = nullptr;
++// Device array of every slot's trigger value pointers, for set_one.
++hsa_signal_value_t** g_trigger_values = nullptr;
++hipStream_t g_drain_stream = nullptr;
++sem_t g_term;
++struct sigaction g_old_term;
++constexpr double kDrainSeconds = 5.0;
++int g_drop_piece = -1, g_drop_index = -1;
++unsigned long long g_ticks_per_s = 0;
++
++hsa_status_t collect(hsa_agent_t agent, void*) {
++  hsa_device_type_t type;
++  hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &type);
++  if (type == HSA_DEVICE_TYPE_GPU) {
++    uint32_t bdf = 0;
++    hsa_agent_get_info(agent, (hsa_agent_info_t)HSA_AMD_AGENT_INFO_BDFID, &bdf);
++    g_gpus.push_back({agent, (bdf >> 8) & 0xff});
++  }
++  return HSA_STATUS_SUCCESS;
++}
++
++int agent_of(int hip_dev, hsa_agent_t* out) {
++  hipDeviceProp_t prop;
++  if (hipGetDeviceProperties(&prop, hip_dev) != hipSuccess)
++    return -1;
++  for (const Gpu& g : g_gpus)
++    if (g.bus == (uint32_t)prop.pciBusID) {
++      *out = g.agent;
++      return 0;
++    }
++  return -2;
++}
++
++using Clock = std::chrono::steady_clock;
++
++Clock::time_point deadline_in(double seconds) {
++  return Clock::now() +
++      std::chrono::duration_cast<Clock::duration>(
++             std::chrono::duration<double>(seconds));
++}
++
++// Waits until `s` drops below 1 (its copy finished); false after `deadline`,
++// so a copy that never runs fails the call instead of hanging it.
++bool wait_done(hsa_signal_t s, Clock::time_point deadline) {
++  while (hsa_signal_load_scacquire(s) >= 1) {
++    if (Clock::now() > deadline)
++      return false;
++    hsa_signal_wait_scacquire(
++        s, HSA_SIGNAL_CONDITION_LT, 1, 1000000, HSA_WAIT_STATE_ACTIVE);
++  }
++  return true;
++}
++
++int lowest(uint32_t mask) {
++  for (int e = 0; e < 32; ++e)
++    if (mask >> e & 1)
++      return e;
++  return -1;
++}
++
++__global__ void release_trigger(hsa_signal_value_t* value) {
++  __hip_atomic_store(
++      value,
++      (hsa_signal_value_t)0,
++      __ATOMIC_RELEASE,
++      __HIP_MEMORY_SCOPE_SYSTEM);
++}
++
++// Sets *one to `value`; with `count` triggers, then releases them all.
++__global__ void set_one_and_release(
++    int* one,
++    int value,
++    hsa_signal_value_t** triggers,
++    int count) {
++  __hip_atomic_store(one, value, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
++  for (int i = 0; i < count; ++i)
++    __hip_atomic_store(
++        triggers[i],
++        (hsa_signal_value_t)0,
++        __ATOMIC_RELEASE,
++        __HIP_MEMORY_SCOPE_SYSTEM);
++}
++
++// Waits until all `count` words at `words` read 1 (acquire, system scope). A
++// word that reads 2 came from a sender that abandoned the call: the wait
++// records those words and returns at once. Otherwise, once `budget` wall-clock
++// ticks have passed, it records the words still missing and returns. Either
++// way the stream moves on; the host raises or aborts. Once one wait of a call
++// has failed, the call's later waits return at once, so a call spends at most
++// one timeout in its waits.
++__global__ void wait_flags(
++    const int* words,
++    int count,
++    unsigned long long budget,
++    RsdmaError* err,
++    int piece,
++    int call) {
++  unsigned long long start = wall_clock64();
++  if (__hip_atomic_load(&err->count, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) &&
++      __hip_atomic_load(&err->call, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) ==
++          call)
++    return;
++  while (true) {
++    unsigned long long missing = 0, abandoned = 0;
++    for (int i = 0; i < count; ++i) {
++      int v = __hip_atomic_load(
++          words + i, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
++      if (v == 2)
++        abandoned |= 1ull << i;
++      else if (v != 1)
++        missing |= 1ull << i;
++    }
++    if (!missing && !abandoned)
++      return;
++    if (abandoned || wall_clock64() - start > budget) {
++      if (__hip_atomic_fetch_add(
++              &err->count, 1ull, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) ==
++          0) {
++        err->missing = abandoned ? abandoned : missing;
++        err->piece = piece;
++        err->call = call;
++        err->status = abandoned ? 1 : 0;
++      }
++      __threadfence_system();
++      return;
++    }
++    __builtin_amdgcn_s_sleep(2);
++  }
++}
++
++// Barrier of `world` ranks: increments the epoch at *epoch, writes it to word
++// `rank` of every rank's arrival words (peers[q] is rank q's, mapped here), then
++// waits until every word of its own, own[q], has reached it. A rank that is
++// ahead has written a later epoch, which counts too. Bounded as wait_flags: once
++// `budget` ticks have passed, the ranks still missing are recorded and the
++// stream moves on.
++__global__ void barrier(
++    unsigned long long* const* peers,
++    const unsigned long long* own,
++    int world,
++    int rank,
++    unsigned long long* epoch,
++    unsigned long long budget,
++    RsdmaError* err,
++    int call) {
++  unsigned long long start = wall_clock64();
++  unsigned long long e = *epoch + 1;
++  *epoch = e;
++  for (int q = 0; q < world; ++q)
++    __hip_atomic_store(
++        peers[q] + rank, e, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
++  while (true) {
++    unsigned long long missing = 0;
++    for (int q = 0; q < world; ++q) {
++      unsigned long long v = __hip_atomic_load(
++          own + q, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
++      if ((long long)(v - e) < 0)
++        missing |= 1ull << q;
++    }
++    if (!missing)
++      return;
++    if (wall_clock64() - start > budget) {
++      if (__hip_atomic_fetch_add(
++              &err->count, 1ull, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) ==
++          0) {
++        err->missing = missing;
++        err->piece = -2;
++        err->call = call;
++        err->status = 0;
++      }
++      __threadfence_system();
++      return;
++    }
++    __builtin_amdgcn_s_sleep(2);
++  }
++}
++
++// Launched once at init: fails to launch if the library has no code object for
++// this GPU.
++__global__ void probe(int* word) {
++  *word = 0;
++}
++
++// Grows `v` to `n` signals, all at value 0; false if ROCr cannot create one.
++bool grow(std::vector<hsa_signal_t>& v, int n) {
++  while ((int)v.size() < n) {
++    hsa_signal_t s;
++    if (hsa_signal_create(0, 0, nullptr, &s) != HSA_STATUS_SUCCESS)
++      return false;
++    v.push_back(s);
++  }
++  return true;
++}
++
++// Waits, up to `seconds` in all, for the copies of `slot`'s previous use to
++// finish, then sets its triggers to 1. Each data and flag signal is set to 1
++// only as its copy is issued, so one that was never issued is not waited for.
++int arm(int slot, int n_data, int n_flags, double seconds) {
++  Slot& s = g_slots[slot];
++  auto deadline = deadline_in(seconds);
++  for (int i = 0; i < s.armed_data; ++i)
++    if (!wait_done(s.data[i], deadline))
++      return -1000 - i; // data copy i never landed
++  for (int i = 0; i < s.armed_flags; ++i)
++    if (!wait_done(s.flag[i], deadline))
++      return -2000 - i; // flag write i never landed
++  // The slot is idle now, so it can grow for a call larger than any before.
++  if (!grow(s.data, n_data) || !grow(s.flag, n_flags))
++    return -1;
++  for (int k = 0; k < kTriggers; ++k)
++    hsa_signal_store_relaxed(s.trigger[k], 1);
++  s.armed_data = n_data;
++  s.armed_flags = n_flags;
++  return 0;
++}
++
++// Issues piece `piece` of a call on `slot`, using its data signals piece * n *
++// m onward and its flag signals piece * n onward.
++int issue(int slot, int piece, const Push& p) {
++  Slot& s = g_slots[slot];
++  int first = piece * p.n * p.m;
++  // Every piece waits for its trigger itself, rather than relying on queueing
++  // behind piece 0.
++  for (int c = 0; c < p.n * p.m; ++c) {
++    hsa_amd_sdma_engine_id_t engine =
++        (hsa_amd_sdma_engine_id_t)(1u << p.engines[c / p.m]);
++    hsa_signal_store_relaxed(s.data[first + c], 1);
++    hsa_status_t st = hsa_amd_memory_async_copy_on_engine(
++        (void*)p.dst[c],
++        g_local,
++        (const void*)p.src[c],
++        g_local,
++        p.bytes[c % p.m],
++        1,
++        &s.trigger[p.k],
++        s.data[first + c],
++        engine,
++        true);
++    if (st != HSA_STATUS_SUCCESS) {
++      hsa_signal_store_relaxed(s.data[first + c], 0);
++      return -100 - (int)st;
++    }
++  }
++  hsa_amd_sdma_engine_id_t spare =
++      (hsa_amd_sdma_engine_id_t)(1u << p.engines[p.n]);
++  for (int i = 0; i < p.n; ++i) {
++    void* flag = (void*)p.flag_dst[i];
++    if (piece == g_drop_piece &&
++        i == g_drop_index) { // test hook: this flag goes nowhere
++      flag = g_scratch;
++      g_drop_piece = g_drop_index = -1;
++    }
++    hsa_signal_store_relaxed(s.flag[piece * p.n + i], 1);
++    hsa_status_t st = hsa_amd_memory_async_copy_on_engine(
++        flag,
++        g_local,
++        g_one,
++        g_local,
++        4,
++        p.m,
++        &s.data[first + i * p.m],
++        s.flag[piece * p.n + i],
++        spare,
++        true);
++    if (st != HSA_STATUS_SUCCESS) {
++      hsa_signal_store_relaxed(s.flag[piece * p.n + i], 0);
++      return -200 - (int)st;
++    }
++  }
++  return 0;
++}
++
++int run(const Plan& plan) {
++  int rc = arm(plan.slot, plan.n_data, plan.n_flags, plan.seconds);
++  for (int i = 0; rc == 0 && i < (int)plan.pushes.size(); ++i)
++    rc = issue(plan.slot, i, plan.pushes[i]);
++  return rc;
++}
++
++// Host-function node of a captured call: runs its plan on every replay; a
++// failure is recorded for the watchdog (or the next eager call) to report, and
++// the call's flag waits time out.
++void run_node(void* data) {
++  const Plan* plan = static_cast<const Plan*>(data);
++  int rc = run(*plan);
++  if (rc != 0 &&
++      __atomic_fetch_add(&g_error->count, 1ull, __ATOMIC_RELAXED) == 0) {
++    g_error->missing = 0;
++    g_error->piece = -1;
++    g_error->call = plan->call;
++    g_error->status = rc;
++  }
++}
++
++// Sets *g_one to `one`, releasing every trigger with it if `release`, on the
++// drain stream; false if that is not done within `deadline`.
++bool set_one(int one, bool release, Clock::time_point deadline) {
++  int count = release ? (int)g_slots.size() * kTriggers : 0;
++  hipLaunchKernelGGL(
++      set_one_and_release,
++      dim3(1),
++      dim3(1),
++      0,
++      g_drain_stream,
++      g_one,
++      one,
++      g_trigger_values,
++      count);
++  if (hipGetLastError() != hipSuccess)
++    return false;
++  while (hipStreamQuery(g_drain_stream) == hipErrorNotReady) {
++    if (Clock::now() > deadline)
++      return false;
++    std::this_thread::yield();
++  }
++  return true;
++}
++
++// SIGTERM: drain (on a thread, as the handler may only post), then let the
++// previous disposition run.
++void on_term(int, siginfo_t*, void*) {
++  sem_post(&g_term);
++}
++
++void drain_on_term() {
++  while (sem_wait(&g_term) != 0) {
++  }
++  rsdma_drain(kDrainSeconds, 0);
++  sigaction(SIGTERM, &g_old_term, nullptr);
++  raise(SIGTERM);
++}
++
++} // namespace
++
++extern "C" {
++
++// Bumped whenever an exported signature or the meaning of a result changes;
++// _rocm_sdma.py refuses a library built from another version.
++int rsdma_abi_version() {
++  return 3;
++}
++
++// `slots` calls may be in flight at once; a slot is reused only after its
++// copies finished.
++int rsdma_init(int local_dev, int slots) {
++  if (!g_slots.empty())
++    return 0;
++  if (hsa_init() != HSA_STATUS_SUCCESS)
++    return -1;
++  if (hsa_iterate_agents(collect, nullptr) != HSA_STATUS_SUCCESS)
++    return -2;
++  if (agent_of(local_dev, &g_local))
++    return -3;
++  if (hipHostMalloc(
++          (void**)&g_error,
++          sizeof(RsdmaError),
++          hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess)
++    return -8;
++  *g_error = RsdmaError{};
++  if (hipMalloc((void**)&g_scratch, 64) != hipSuccess)
++    return -9;
++  g_one = g_scratch + 1;
++  hipLaunchKernelGGL(probe, dim3(1), dim3(1), 0, 0, g_scratch);
++  if (hipGetLastError() != hipSuccess || hipDeviceSynchronize() != hipSuccess)
++    return -11; // no code for this GPU
++  int khz = 0;
++  if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, local_dev) !=
++          hipSuccess ||
++      khz <= 0)
++    return -10;
++  g_ticks_per_s = (unsigned long long)khz * 1000ull;
++  if (hipStreamCreateWithFlags(&g_drain_stream, hipStreamNonBlocking) !=
++      hipSuccess)
++    return -12;
++  g_slots.resize(slots);
++  std::vector<hsa_signal_value_t*> values;
++  for (Slot& s : g_slots) {
++    // Triggers are written by a kernel, so their values must be addressable:
++    // GPU-only signals.
++    for (int k = 0; k < kTriggers; ++k) {
++      if (hsa_amd_signal_create(
++              0, 0, nullptr, HSA_AMD_SIGNAL_AMD_GPU_ONLY, &s.trigger[k]) !=
++          HSA_STATUS_SUCCESS)
++        return -4;
++      if (hsa_amd_signal_value_pointer(s.trigger[k], &s.trigger_value[k]) !=
++          HSA_STATUS_SUCCESS)
++        return -5;
++      values.push_back(const_cast<hsa_signal_value_t*>(s.trigger_value[k]));
++    }
++  }
++  size_t bytes = values.size() * sizeof(hsa_signal_value_t*);
++  if (hipMalloc((void**)&g_trigger_values, bytes) != hipSuccess ||
++      hipMemcpy(g_trigger_values, values.data(), bytes, hipMemcpyHostToDevice) !=
++          hipSuccess)
++    return -13;
++  if (!set_one(1, false, deadline_in(kDrainSeconds)))
++    return -14;
++  if (sem_init(&g_term, 0, 0) != 0)
++    return -15;
++  std::thread(drain_on_term).detach();
++  struct sigaction sa = {};
++  sa.sa_sigaction = on_term;
++  sa.sa_flags = SA_SIGINFO | SA_RESTART;
++  sigemptyset(&sa.sa_mask);
++  if (sigaction(SIGTERM, &sa, &g_old_term) != 0)
++    return -16;
++  return 0;
++}
++
++// Stops this process's copies from waiting on anything: sets the word every
++// flag write copies to 2, so peers' waits for them fail at once, releases
++// every trigger of every slot, then waits up to `seconds` in all for every
++// armed copy and flag write. With `reset`, once they have all finished, sets
++// the word back to 1 for later calls. Returns how many copies are still
++// pending (0 if none) or a negative code.
++int rsdma_drain(double seconds, int reset) {
++  if (g_slots.empty())
++    return 0;
++  auto deadline = deadline_in(seconds);
++  if (!set_one(2, true, deadline))
++    return -1;
++  int pending = 0;
++  for (Slot& s : g_slots) {
++    for (int i = 0; i < s.armed_data; ++i)
++      pending += !wait_done(s.data[i], deadline);
++    for (int i = 0; i < s.armed_flags; ++i)
++      pending += !wait_done(s.flag[i], deadline);
++  }
++  if (pending == 0 && reset && !set_one(1, false, deadline))
++    return -2;
++  return pending;
++}
++
++// One SDMA engine (bit index) per peer, in engines[0..n-1]: ROCr's preferred
++// engine for writing from `local_dev` to that peer; a peer whose preferred
++// engine is taken gets the lowest available engine no peer prefers (then any
++// free one). engines[n] is a spare engine, used by no peer, for the flag
++// writes.
++int rsdma_engine_plan(
++    int local_dev,
++    const int* peer_devs,
++    int n,
++    int* engines) {
++  hsa_agent_t local, peer;
++  if (agent_of(local_dev, &local))
++    return -1;
++  std::vector<uint32_t> avail(n), preferred(n, 0);
++  for (int i = 0; i < n; ++i) {
++    if (agent_of(peer_devs[i], &peer))
++      return -2;
++    if (hsa_amd_memory_copy_engine_status(peer, local, &avail[i]) !=
++        HSA_STATUS_SUCCESS)
++      return -3;
++    uint32_t mask = 0;
++    if (hsa_amd_memory_get_preferred_copy_engine(peer, local, &mask) ==
++        HSA_STATUS_SUCCESS)
++      preferred[i] = mask;
++  }
++  uint32_t used = 0, wanted = 0, everywhere = ~0u;
++  for (int i = 0; i < n; ++i) {
++    engines[i] = lowest(preferred[i] & avail[i]);
++    if (engines[i] >= 0)
++      wanted |= 1u << engines[i];
++    everywhere &= avail[i];
++  }
++  for (int i = 0; i < n; ++i) {
++    uint32_t bit = engines[i] >= 0 ? 1u << engines[i] : 0;
++    if (bit && !(used & bit)) {
++      used |= bit;
++      continue;
++    }
++    engines[i] = -1;
++  }
++  for (int i = 0; i < n; ++i) {
++    if (engines[i] >= 0)
++      continue;
++    int e = lowest(avail[i] & ~used & ~wanted);
++    if (e < 0)
++      e = lowest(avail[i] & ~used);
++    if (e < 0)
++      return -4;
++    engines[i] = e;
++    used |= 1u << e;
++  }
++  // The flag writes name the local GPU on both sides, like the data copies; any
++  // engine that every link offers will do, preferably one no peer uses.
++  engines[n] = lowest(everywhere & ~used);
++  if (engines[n] < 0)
++    engines[n] = lowest(everywhere);
++  return engines[n] < 0 ? -5 : 0;
++}
++
++// A plan for a call on `slot` of up to `n_data` data copies and `n_flags` flag
++// writes; null if the slot does not exist. Running it first waits up to
++// `seconds` for the slot's previous copies.
++void* rsdma_plan_new(int slot, int n_data, int n_flags, int call, double seconds) {
++  if (slot < 0 || slot >= (int)g_slots.size())
++    return nullptr;
++  return new Plan{slot, n_data, n_flags, call, seconds, {}};
++}
++
++// Adds the call's next piece (see Push).
++int rsdma_plan_push(
++    void* handle,
++    int k,
++    const uint64_t* dst,
++    const uint64_t* src,
++    const uint64_t* bytes,
++    const int* engines,
++    int n,
++    int m,
++    const uint64_t* flag_dst) {
++  Plan& plan = *static_cast<Plan*>(handle);
++  int piece = (int)plan.pushes.size();
++  if ((piece + 1) * n * m > plan.n_data || (piece + 1) * n > plan.n_flags ||
++      k < 0 || k >= kTriggers)
++    return -1;
++  plan.pushes.push_back(
++      Push{
++          k,
++          n,
++          m,
++          std::vector<uint64_t>(bytes, bytes + m),
++          std::vector<uint64_t>(dst, dst + n * m),
++          std::vector<uint64_t>(src, src + n * m),
++          std::vector<uint64_t>(flag_dst, flag_dst + n),
++          std::vector<int>(engines, engines + n + 1)});
++  return 0;
++}
++
++// Arms the plan's slot and issues its copies now; frees the plan.
++int rsdma_plan_run(void* handle) {
++  Plan* plan = static_cast<Plan*>(handle);
++  int rc = run(*plan);
++  delete plan;
++  return rc;
++}
++
++// Enqueues the plan on `stream` as a host function (during graph capture, a
++// host-function node): it runs when the stream reaches it, on every replay. The
++// plan is kept for as long as the process runs, as the graph may be replayed at
++// any time.
++int rsdma_plan_enqueue(void* handle, hipStream_t stream) {
++  return hipLaunchHostFunc(stream, run_node, handle) == hipSuccess ? 0 : -1;
++}
++
++// Enqueues the release of `slot`'s trigger `k` on `stream`: copies gated on it
++// start once the stream reaches this point.
++int rsdma_release(int slot, int k, hipStream_t stream) {
++  if (slot < 0 || slot >= (int)g_slots.size() || k < 0 || k >= kTriggers)
++    return -2;
++  hipLaunchKernelGGL(
++      release_trigger,
++      dim3(1),
++      dim3(1),
++      0,
++      stream,
++      const_cast<hsa_signal_value_t*>(g_slots[slot].trigger_value[k]));
++  return hipGetLastError() == hipSuccess ? 0 : -1;
++}
++
++// Enqueues on `stream` a wait until the `count` 32-bit flags at `words` all
++// read 1. A wait that finds a flag from a sender that abandoned the call, or
++// is still missing flags after `seconds`, is recorded (rsdma_peek_error,
++// rsdma_take_error); then the stream moves on.
++int rsdma_wait_flags(
++    hipStream_t stream,
++    uint64_t words,
++    int count,
++    double seconds,
++    int piece,
++    int call) {
++  if (count > 64)
++    return -1;
++  unsigned long long budget =
++      (unsigned long long)(seconds * (double)g_ticks_per_s);
++  hipLaunchKernelGGL(
++      wait_flags,
++      dim3(1),
++      dim3(1),
++      0,
++      stream,
++      (const int*)words,
++      count,
++      budget,
++      g_error,
++      piece,
++      call);
++  return hipGetLastError() == hipSuccess ? 0 : -2;
++}
++
++// Enqueues on `stream` a barrier of `world` ranks (see barrier): `peers` is a
++// device array of every rank's arrival words, mapped here, `own` this rank's,
++// `epoch` a device word only this rank's barriers on them use. A barrier still
++// missing ranks after `seconds` is recorded as a failure with piece -2.
++int rsdma_barrier(
++    hipStream_t stream,
++    uint64_t peers,
++    uint64_t own,
++    int world,
++    int rank,
++    uint64_t epoch,
++    double seconds,
++    int call) {
++  if (world > 64 || rank < 0 || rank >= world)
++    return -1;
++  unsigned long long budget =
++      (unsigned long long)(seconds * (double)g_ticks_per_s);
++  hipLaunchKernelGGL(
++      barrier,
++      dim3(1),
++      dim3(1),
++      0,
++      stream,
++      (unsigned long long* const*)peers,
++      (const unsigned long long*)own,
++      world,
++      rank,
++      (unsigned long long*)epoch,
++      budget,
++      g_error,
++      call);
++  return hipGetLastError() == hipSuccess ? 0 : -2;
++}
++
++static_assert(sizeof(hipIpcMemHandle_t) == 64, "rsdma_ipc_* pass 64-byte handles");
++
++// `size` bytes of zeroed device memory at *ptr, and the hipIpc handle (64
++// bytes) that maps them in another process.
++int rsdma_ipc_alloc(uint64_t size, void** ptr, char* handle) {
++  if (hipMalloc(ptr, size) != hipSuccess)
++    return -1;
++  if (hipMemset(*ptr, 0, size) != hipSuccess ||
++      hipDeviceSynchronize() != hipSuccess)
++    return -2;
++  hipIpcMemHandle_t h;
++  if (hipIpcGetMemHandle(&h, *ptr) != hipSuccess)
++    return -3;
++  memcpy(handle, &h, sizeof(h));
++  return 0;
++}
++
++// Maps another process's rsdma_ipc_alloc memory at *ptr.
++int rsdma_ipc_open(const char* handle, void** ptr) {
++  hipIpcMemHandle_t h;
++  memcpy(&h, handle, sizeof(h));
++  return hipIpcOpenMemHandle(ptr, h, hipIpcMemLazyEnablePeerAccess) ==
++          hipSuccess
++      ? 0
++      : -1;
++}
++
++// How many failures were recorded (0 if none) and the first one's piece, call
++// id, status and missing-flag mask, without clearing the record: for a watchdog
++// that polls it.
++int rsdma_peek_error(int* piece, int* call, int* status, uint64_t* missing) {
++  volatile RsdmaError* e = g_error;
++  if (e == nullptr)
++    return 0;
++  unsigned long long count = e->count;
++  if (count == 0)
++    return 0;
++  *piece = e->piece;
++  *call = e->call;
++  *status = e->status;
++  *missing = e->missing;
++  return (int)(count > 0x7fffffff ? 0x7fffffff : count);
++}
++
++// As rsdma_peek_error, and clears the record.
++int rsdma_take_error(int* piece, int* call, int* status, uint64_t* missing) {
++  int count = rsdma_peek_error(piece, call, status, missing);
++  if (count)
++    g_error->count = 0;
++  return count;
++}
++
++// Test hook: the next issue of piece `piece` diverts its flag write for peer
++// index `index` to a scratch word, as if it were lost.
++int rsdma_debug_drop_flag(int piece, int index) {
++  g_drop_piece = piece;
++  g_drop_index = index;
++  return 0;
++}
++}
+diff --git a/torch/distributed/_symmetric_memory/_rocm_sdma.py b/torch/distributed/_symmetric_memory/_rocm_sdma.py
+new file mode 100644
+index 00000000000..35746505926
+--- /dev/null
++++ b/torch/distributed/_symmetric_memory/_rocm_sdma.py
+@@ -0,0 +1,1076 @@
++"""SDMA copy engines for symm_mem's fused all-gather + matmul and matmul + reduce-scatter on ROCm,
++and their scaled (_scaled_mm) variants.
++
++The default implementations move shards with tensor copies from peers'
++symmetric-memory buffers (_pipelined_all_gather_and_consume,
++_pipelined_produce_and_all2all). On ROCm, HIP runs concurrent copies out of those
++buffers one at a time, so the all-gather moves at about one link's rate, and the
++copies compete with the matmuls for compute units. Here every rank pushes its
++data into each peer's inbox with ROCr's
++hsa_amd_memory_async_copy_on_engine, one SDMA engine per peer (the engine ROCr
++prefers for writing to that peer), all peers at once. The copies use no compute
++units.
++
++All-gather + matmul: each rank's rows are cut into `chunks` pieces. Piece c of
++rank r lands in rows r * M + c * block of every peer's inbox, so the inbox holds
++the gathered A in natural order. The compute stream waits for piece c of every
++rank and runs its matmul, one batched GEMM over the (world, block, K) rows, while
++later pieces are in flight. The scaled variant runs one _scaled_mm per rank's
++piece; row-wise sharded A scales travel with A's rows, in the same pushes.
++
++Matmul + reduce-scatter: matmul c computes this rank's partial sums for piece c of
++every rank's output rows; once it is done, the engines push each owner's piece
++into that owner's inbox, and each rank sums the partials it received for piece c
++(in fp32) one piece behind, so the next matmul is never held up by a wait. The
++scaled variant computes the partial sums with one _scaled_mm per owner, in its
++output dtype.
++
++Each piece's GEMMs are the same for every call of a shape, and so are the order
++of the copies and the order of the fp32 sums, so results are bitwise
++reproducible from run to run.
++
++Each call zeroes its flags and puts this rank's own data in place on the compute
++stream, then passes a barrier; a one-thread kernel then releases the copies,
++which wait for it on the SDMA engines.
++
++Inbox (TORCH_SYMM_MEM_ROCM_SDMA_INBOX): with ipc (default), each rank's inbox is
++device memory that the other ranks' processes map with hipIpc handles, and the
++barrier is a one-thread kernel on arrival words mapped the same way, bounded
++like a flag wait; this path never rendezvouses symmetric memory. With symm_mem,
++the inbox is the group's symmetric-memory workspace (get_symm_mem_workspace) and
++the barrier its signal-pad barrier. An ipc inbox grows like the workspace, and
++the memory it outgrew stays mapped for as long as the process runs, as graphs
++captured earlier may still use it.
++
++Failures: no wait, on the GPU or the host, is unbounded. A flag wait records
++which flags did not land within TORCH_SYMM_MEM_ROCM_SDMA_TIMEOUT_S seconds
++(default 30), and the stream moves on (that call's output is wrong; the call's
++later waits return at once). Waiting for a slot's previous copies before reusing
++it is bounded by the same timeout, and a barrier by three times it (an ipc
++barrier that runs out of time is reported like a flag wait; a symm_mem one
++faults the GPU). With
++TORCH_SYMM_MEM_ROCM_SDMA_ON_TIMEOUT=abort (default) a watchdog thread logs the
++failure and aborts the process within about 0.1 s; with =raise the next eager
++call raises.
++
++A process never leaves copies waiting on its GPU's SDMA engines: when an
++exception (including KeyboardInterrupt) stops an eager call after its copies
++were issued, before the watchdog aborts, at exit, and on SIGTERM (a handler set
++up with the transport, which then runs the previous disposition), the transport
++drains: every copy is released and given DRAIN_S seconds to finish, and the
++flag writes still to come carry a value that tells peers the call was abandoned,
++so their waits fail at once rather than at the timeout. After an exception the
++rank still passes the call's last barrier, so peers are not left to time out
++there, and the error is raised; if the copies did not finish, later calls raise
++too.
++
++CUDA graphs: a call captured into a graph enqueues its host side (arming its
++signals and issuing its copies) as a host-function node, so every replay issues
++the copies when the stream reaches the call. Captured calls take their signals
++from slots apart from eager calls', so an eager call never waits on a graph's
++copies or the reverse. As for the other symm_mem ops, the inbox cannot be
++allocated during capture: run each op once, eagerly, with the shapes it will be
++captured with (the first call per process group also sets up this module).
++
++Opt-in with TORCH_SYMM_MEM_ENABLE_ROCM_SDMA=1. The transport (_rocm_sdma.hip) is
++built with torch.utils.cpp_extension on first use, for the GPU's architecture
++(needs hipcc). It runs on the architectures in VALIDATED_ARCHS; on others the
++default path runs unless TORCH_SYMM_MEM_ROCM_SDMA_ALLOW_UNTESTED=1. Pieces per
++rank: TORCH_SYMM_MEM_ROCM_SDMA_CHUNKS, or by default the most pieces, up to
++AUTO_MAX_CHUNKS, that keep each piece at least AUTO_MIN_PIECE_BYTES (a piece of the
++rank's A rows for the all-gather, of an owner's output rows for the reduce-scatter),
++taking a power of two; then the largest count not above that which divides the rows.
++Smaller pieces start the first GEMM sooner but give the engines and the GEMMs less
++work per launch.
++"""
++
++import atexit
++import ctypes
++import hashlib
++import logging
++import math
++import os
++import sys
++import threading
++import time
++from pathlib import Path
++
++import torch
++import torch.distributed as dist
++import torch.distributed._symmetric_memory as symm_mem
++import torch.distributed.distributed_c10d as c10d
++
++
++logger = logging.getLogger(__name__)
++
++# GPU architectures the path is validated on.
++VALIDATED_ARCHS = ("gfx950",)
++MAX_CHUNKS = 16  # triggers per slot in the transport
++AUTO_MAX_CHUNKS = 8
++AUTO_MIN_PIECE_BYTES = 16 << 20
++MAX_WORLD = 64  # flag words one wait kernel checks
++ABI_VERSION = 3  # rsdma_abi_version of the transport this module calls
++DRAIN_S = 5.0  # how long an abandoned call's copies get to finish
++_EAGER_SLOTS = 4
++_CAPTURE_SLOTS = 8
++
++_lib = None
++_groups: dict[str, "_Group"] = {}
++_ipc_workspaces: dict[str, "_IpcWorkspace"] = {}
++_outgrown: list["_IpcWorkspace"] = []  # kept mapped: captured graphs may still use them
++_next_eager_slot = 0
++_next_capture_slot = 0
++_last_call = 0
++_broken: str | None = None  # why the transport can no longer be used
++_watchdog = None
++_warned_archs: set[str] = set()
++_warned_default_path = False
++
++# Calls that took this path, per op (for tests).
++num_calls = {
++    "fused_all_gather_matmul": 0,
++    "fused_matmul_reduce_scatter": 0,
++    "fused_all_gather_scaled_matmul": 0,
++    "fused_scaled_matmul_reduce_scatter": 0,
++}
++
++
++def _env(name: str, default: str) -> str:
++    return os.environ.get(f"TORCH_SYMM_MEM_{name}", default).strip()
++
++
++def _timeout_s() -> float:
++    return float(_env("ROCM_SDMA_TIMEOUT_S", "30"))
++
++
++def _on_timeout() -> str:
++    mode = _env("ROCM_SDMA_ON_TIMEOUT", "abort").lower()
++    if mode not in ("abort", "raise"):
++        raise ValueError(
++            f"TORCH_SYMM_MEM_ROCM_SDMA_ON_TIMEOUT must be abort or raise; got {mode!r}"
++        )
++    return mode
++
++
++def _inbox_mode() -> str:
++    mode = _env("ROCM_SDMA_INBOX", "ipc").lower()
++    if mode not in ("ipc", "symm_mem"):
++        raise ValueError(
++            f"TORCH_SYMM_MEM_ROCM_SDMA_INBOX must be ipc or symm_mem; got {mode!r}"
++        )
++    return mode
++
++
++def _arch(device: torch.device) -> str:
++    return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
++
++
++def _check(rc: int, what: str) -> None:
++    if rc != 0:
++        raise RuntimeError(f"{what} failed with {rc}")
++
++
++def enabled() -> bool:
++    return torch.version.hip is not None and _env("ENABLE_ROCM_SDMA", "0") == "1"
++
++
++def _supported(t: torch.Tensor, row_dim: int, group_name: str) -> bool:
++    if (
++        not enabled()
++        or t.device.type != "cuda"
++        or t.dim() < 2
++        or not 0 <= row_dim < t.dim() - 1
++    ):
++        return False
++    if not 2 <= c10d._resolve_process_group(group_name).size() <= MAX_WORLD:
++        return False
++    arch = _arch(t.device)
++    if arch in VALIDATED_ARCHS or _env("ROCM_SDMA_ALLOW_UNTESTED", "0") == "1":
++        return True
++    if arch not in _warned_archs:
++        _warned_archs.add(arch)
++        logger.warning(
++            "symm_mem's SDMA path is validated on %s, not %s; using the default path. Set "
++            "TORCH_SYMM_MEM_ROCM_SDMA_ALLOW_UNTESTED=1 to use it anyway.",
++            ", ".join(VALIDATED_ARCHS),
++            arch,
++        )
++    return False
++
++
++def warn_default_path(op: str) -> None:
++    """Called when the path is enabled but `op` runs the default path: warn once that the default
++    path rendezvouses symmetric memory, which this path's ipc inbox avoids."""
++    global _warned_default_path
++    if _warned_default_path:
++        return
++    _warned_default_path = True
++    logger.warning(
++        "symm_mem's SDMA path does not support this %s call; it runs the default path, which "
++        "rendezvouses symmetric memory (on some amdgpu 6.x drivers this moves the memory to the "
++        "host). Warned once per process.",
++        op,
++    )
++
++
++def should_use_all_gather_matmul(
++    A_shard: torch.Tensor, Bs: list[torch.Tensor], gather_dim: int, group_name: str
++) -> bool:
++    """Whether fused_all_gather_matmul takes this path (other cases run the default one)."""
++    return all(B.dim() == 2 for B in Bs) and _supported(A_shard, gather_dim, group_name)
++
++
++def should_use_matmul_reduce_scatter(
++    A: torch.Tensor, B: torch.Tensor, reduce_op: str, scatter_dim: int, group_name: str
++) -> bool:
++    """Whether fused_matmul_reduce_scatter takes this path (other cases run the default one)."""
++    if (
++        B.dim() != 2
++        or reduce_op not in ("sum", "avg")
++        or not _supported(A, scatter_dim, group_name)
++    ):
++        return False
++    return A.shape[scatter_dim] % c10d._resolve_process_group(group_name).size() == 0
++
++
++def should_use_all_gather_scaled_matmul(
++    A_shard: torch.Tensor,
++    Bs: list[torch.Tensor],
++    A_scale: torch.Tensor,
++    gather_dim: int,
++    group_name: str,
++) -> bool:
++    """Whether fused_all_gather_scaled_matmul takes this path: tensor-wise, row-wise sharded and
++    row-wise replicated A scales (other cases run the default path)."""
++    if not should_use_all_gather_matmul(A_shard, Bs, gather_dim, group_name):
++        return False
++    world = c10d._resolve_process_group(group_name).size()
++    try:
++        symm_mem._check_and_verify_fp8_all_gather_scale_mode(
++            A_shard, A_scale, gather_dim, world
++        )
++    except ValueError:
++        return False  # the default path reports it
++    return True
++
++
++def should_use_scaled_matmul_reduce_scatter(
++    A: torch.Tensor,
++    B: torch.Tensor,
++    A_scale: torch.Tensor,
++    reduce_op: str,
++    orig_scatter_dim: int,
++    scatter_dim_after_maybe_reshape: int,
++    group_name: str,
++    output_shape: list[int],
++    out_dtype: torch.dtype | None,
++) -> bool:
++    """Whether fused_scaled_matmul_reduce_scatter takes this path: tensor-wise or row-wise A scales,
++    a bf16, fp16 or fp32 result (the partial sums are pushed in it), and each rank's output rows a
++    block of A's rows: A has the output's leading dims and the scatter dims agree, or A was
++    flattened from them and both scatter dims are 0 (other cases run the default path)."""
++    if out_dtype not in (torch.bfloat16, torch.float16, torch.float32):
++        return False
++    if A.dim() == len(output_shape) and list(A.shape[:-1]) == list(output_shape[:-1]):
++        if orig_scatter_dim != scatter_dim_after_maybe_reshape:
++            return False
++    elif orig_scatter_dim != 0 or scatter_dim_after_maybe_reshape != 0:
++        return False
++    if A_scale.numel() > 1 and (
++        A_scale.shape[:-1] != A.shape[:-1] or A_scale.shape[-1] != 1
++    ):
++        return False
++    if not should_use_matmul_reduce_scatter(
++        A, B, reduce_op, scatter_dim_after_maybe_reshape, group_name
++    ):
++        return False
++    world = c10d._resolve_process_group(group_name).size()
++    return output_shape[orig_scatter_dim] % world == 0
++
++
++def _load():
++    """Build (once, cached by torch.utils.cpp_extension) and load the transport."""
++    global _lib
++    if _lib is not None:
++        return _lib
++    from torch.utils import cpp_extension
++
++    source = Path(__file__).with_name("_rocm_sdma.hip")
++    # Named after the source, so a build of another version is never picked up.
++    digest = hashlib.sha256(source.read_bytes()).hexdigest()[:12]
++    path = cpp_extension.load(
++        name=f"torch_symm_mem_rocm_sdma_{digest}",
++        sources=[str(source)],
++        # In extra_cflags, where cpp_extension sees an explicit arch (else it builds for every visible GPU's).
++        extra_cflags=[
++            "-O2",
++            f"--offload-arch={_arch(torch.device('cuda', torch.cuda.current_device()))}",
++        ],
++        extra_ldflags=["-lhsa-runtime64"],
++        is_python_module=False,
++    )
++    lib = ctypes.CDLL(path)
++    lib.rsdma_abi_version.restype = ctypes.c_int
++    if lib.rsdma_abi_version() != ABI_VERSION:
++        raise RuntimeError(
++            f"{path} is SDMA transport version {lib.rsdma_abi_version()}, not {ABI_VERSION}"
++        )
++    i, u64, vp, dbl = ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_double
++    ip, u64p = ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_uint64)
++    for name, argtypes, restype in [
++        ("rsdma_init", [i, i], i),
++        ("rsdma_drain", [dbl, i], i),
++        ("rsdma_engine_plan", [i, ip, i, ip], i),
++        ("rsdma_plan_new", [i, i, i, i, dbl], vp),
++        ("rsdma_plan_push", [vp, i, u64p, u64p, u64p, ip, i, i, u64p], i),
++        ("rsdma_plan_run", [vp], i),
++        ("rsdma_plan_enqueue", [vp, vp], i),
++        ("rsdma_release", [i, i, vp], i),
++        ("rsdma_wait_flags", [vp, u64, i, dbl, i, i], i),
++        ("rsdma_peek_error", [ip, ip, ip, u64p], i),
++        ("rsdma_take_error", [ip, ip, ip, u64p], i),
++        ("rsdma_debug_drop_flag", [i, i], i),
++        ("rsdma_barrier", [vp, u64, u64, i, i, u64, dbl, i], i),
++        ("rsdma_ipc_alloc", [u64, ctypes.POINTER(vp), ctypes.c_char_p], i),
++        ("rsdma_ipc_open", [ctypes.c_char_p, ctypes.POINTER(vp)], i),
++    ]:
++        getattr(lib, name).argtypes = argtypes
++        getattr(lib, name).restype = restype
++    _lib = lib
++    atexit.register(lib.rsdma_drain, DRAIN_S, 0)
++    return lib
++
++
++def _ipc_share(lib, group, size: int) -> list[int]:
++    """`size` bytes of zeroed device memory on every rank of `group`, mapped in this process with
++    hipIpc handles: every rank's address here, in group rank order. Collective."""
++    ptr, handle = ctypes.c_void_p(), ctypes.create_string_buffer(64)
++    _check(lib.rsdma_ipc_alloc(size, ctypes.byref(ptr), handle), "rsdma_ipc_alloc")
++    handles = [None] * group.size()
++    dist.all_gather_object(handles, handle.raw, group=group)
++    bases = []
++    for r, h in enumerate(handles):
++        if r == group.rank():
++            bases.append(ptr.value)
++            continue
++        peer = ctypes.c_void_p()
++        _check(lib.rsdma_ipc_open(h, ctypes.byref(peer)), f"rsdma_ipc_open (rank {r})")
++        bases.append(peer.value)
++    return bases
++
++
++class _Group:
++    """Per process group: this rank's peers in step order, one SDMA engine per peer and a spare one,
++    and the arrival words of the ipc barrier."""
++
++    def __init__(self, group_name: str):
++        if torch.cuda.is_current_stream_capturing():
++            raise RuntimeError(
++                "symm_mem's SDMA path sets up a process group on its first call, which cannot be "
++                "captured: run the op once eagerly before capturing it"
++            )
++        lib = _load()
++        group = c10d._resolve_process_group(group_name)
++        self.rank, self.world = group.rank(), group.size()
++        device = torch.cuda.current_device()
++        devices = [None] * self.world
++        dist.all_gather_object(devices, device, group=group)
++        rc = lib.rsdma_init(device, _EAGER_SLOTS + _CAPTURE_SLOTS)
++        if rc == -11:
++            raise RuntimeError(
++                f"the SDMA transport has no GPU code for {_arch(torch.device('cuda', device))}"
++            )
++        _check(rc, "rsdma_init")
++        self.peers = [(self.rank + step) % self.world for step in range(1, self.world)]
++        n = len(self.peers)
++        peer_devs = (ctypes.c_int * n)(*[devices[p] for p in self.peers])
++        self.engine_arr = (ctypes.c_int * (n + 1))()
++        _check(
++            lib.rsdma_engine_plan(device, peer_devs, n, self.engine_arr),
++            "rsdma_engine_plan",
++        )
++        self.engines = list(self.engine_arr[:n])
++        # Per rank: `world` arrival words (word q: the last barrier epoch rank q reached), then the
++        # epoch word of its own barriers.
++        words = _ipc_share(lib, group, (self.world + 1) * 8)
++        self.arrivals = words[self.rank]
++        self.epoch = self.arrivals + self.world * 8
++        self.arrival_ptrs = torch.tensor(words, dtype=torch.int64, device=device)
++        _start_watchdog(lib)
++
++    def barrier(self, seconds: float) -> None:
++        """Enqueue on the current stream a barrier of the group's ranks, bounded by `seconds`; one
++        that runs out of time is reported as a failure of the current call."""
++        _check(
++            _load().rsdma_barrier(
++                ctypes.c_void_p(torch.cuda.current_stream().cuda_stream),
++                self.arrival_ptrs.data_ptr(),
++                self.arrivals,
++                self.world,
++                self.rank,
++                self.epoch,
++                seconds,
++                _last_call,
++            ),
++            "rsdma_barrier",
++        )
++
++
++def _group(group_name: str) -> _Group:
++    if group_name not in _groups:
++        _groups[group_name] = _Group(group_name)
++    return _groups[group_name]
++
++
++def engine_plan(group_name: str) -> dict:
++    """This rank's SDMA engines: {peer rank: engine}."""
++    g = _group(group_name)
++    return dict(zip(g.peers, g.engines))
++
++
++def debug_drop_flag(piece: int, peer_index: int) -> None:
++    """Test hook: the next issue of `piece` loses its flag write to peer index `peer_index`."""
++    _load().rsdma_debug_drop_flag(piece, peer_index)
++
++
++def _abandon(error: BaseException, ws, in_last_barrier: bool) -> None:
++    """After `error` stopped an eager call past its first barrier: let every copy of this process
++    finish now, so none is left waiting on a release that never comes, and peers waiting for this
++    call's flags see that it was abandoned and fail at once. Then, unless the call had reached it,
++    pass its last barrier, so peers waiting there are not held until it times out (a timed-out
++    barrier faults their GPU)."""
++    global _broken
++    pending = _load().rsdma_drain(DRAIN_S, 1)
++    if pending != 0:
++        _broken = (
++            f"an earlier call was abandoned ({type(error).__name__}) and its SDMA copies did not "
++            f"finish within {DRAIN_S:g} s ({pending})"
++        )
++        logger.error("symm_mem's SDMA path: %s", _broken)
++    if not in_last_barrier:
++        try:
++            _barrier(ws)
++        except Exception:
++            logger.exception("symm_mem's SDMA path: the abandoned call's last barrier failed")
++
++
++def _failure_message(
++    count: int, piece: int, call: int, status: int, missing: int
++) -> str:
++    rank = dist.get_rank() if dist.is_initialized() else "?"
++    plans = {name: dict(zip(g.peers, g.engines)) for name, g in _groups.items()}
++    if piece == -2:
++        ranks = [i for i in range(MAX_WORLD) if missing >> i & 1]
++        first = (
++            f"call {call}: group ranks {ranks} did not reach its barrier within "
++            f"{3 * _timeout_s():g} s"
++        )
++    elif status == 1:
++        words = [i for i in range(MAX_WORLD) if missing >> i & 1]
++        first = (
++            f"call {call}, piece {piece}: flag words {words} came from ranks that abandoned the "
++            "call (word r is group rank r's)"
++        )
++    elif status:
++        first = f"the host-function node of captured call {call} failed with {status}"
++    else:
++        words = [i for i in range(MAX_WORLD) if missing >> i & 1]
++        first = (
++            f"call {call}, piece {piece}: flag words {words} never set (word r is group rank r's) "
++            f"after {_timeout_s():g} s"
++        )
++    return f"rank {rank}: {count} symm_mem SDMA failure(s). First: {first}. SDMA engine per peer rank: {plans}"
++
++
++def _start_watchdog(lib) -> None:
++    """A thread that, in abort mode (read when it sees a failure), aborts the process once a flag
++    wait or a captured plan failed. In raise mode it leaves the failure to the next eager call."""
++    global _watchdog
++    if _watchdog is not None:
++        return
++
++    def watch():
++        piece, call, status, missing = (
++            ctypes.c_int(),
++            ctypes.c_int(),
++            ctypes.c_int(),
++            ctypes.c_uint64(),
++        )
++        while True:
++            count = lib.rsdma_peek_error(
++                ctypes.byref(piece),
++                ctypes.byref(call),
++                ctypes.byref(status),
++                ctypes.byref(missing),
++            )
++            if count and _on_timeout() == "abort":
++                message = _failure_message(
++                    count, piece.value, call.value, status.value, missing.value
++                )
++                logger.error("%s; aborting", message)
++                print(f"{message}; aborting", file=sys.stderr, flush=True)
++                # No copy of this process is left waiting on the GPU once it is gone.
++                lib.rsdma_drain(DRAIN_S, 0)
++                os.abort()
++            time.sleep(0.1)
++
++    _watchdog = threading.Thread(
++        target=watch, name="symm-mem-rocm-sdma-watchdog", daemon=True
++    )
++    _watchdog.start()
++
++
++def raise_if_failed() -> None:
++    """Raise if a flag wait or captured plan of an earlier call failed (raise mode checks this every eager call)."""
++    piece, call, status, missing = (
++        ctypes.c_int(),
++        ctypes.c_int(),
++        ctypes.c_int(),
++        ctypes.c_uint64(),
++    )
++    count = _load().rsdma_take_error(
++        ctypes.byref(piece),
++        ctypes.byref(call),
++        ctypes.byref(status),
++        ctypes.byref(missing),
++    )
++    if count:
++        raise RuntimeError(
++            _failure_message(
++                count, piece.value, call.value, status.value, missing.value
++            )
++        )
++
++
++class _Plan:
++    """The host side of one call: its slot, call id and the pieces its SDMA engines push."""
++
++    def __init__(self, lib, g: _Group, pieces: int, copies_per_peer: int):
++        global _next_eager_slot, _next_capture_slot, _last_call
++        if _broken:
++            raise RuntimeError(f"symm_mem's SDMA path is unusable: {_broken}")
++        self.lib, self.g = lib, g
++        self.capturing = torch.cuda.is_current_stream_capturing()
++        if self.capturing:
++            self.slot = _EAGER_SLOTS + _next_capture_slot
++            _next_capture_slot = (_next_capture_slot + 1) % _CAPTURE_SLOTS
++        else:
++            if _on_timeout() == "raise":
++                raise_if_failed()
++            self.slot = _next_eager_slot
++            _next_eager_slot = (_next_eager_slot + 1) % _EAGER_SLOTS
++        _last_call += 1
++        self.call = _last_call
++        n = len(g.peers)
++        self.handle = lib.rsdma_plan_new(
++            self.slot, pieces * n * copies_per_peer, pieces * n, self.call, _timeout_s()
++        )
++        if not self.handle:
++            raise RuntimeError("rsdma_plan_new failed")
++
++    def push(
++        self,
++        k: int,
++        dst: list[int],
++        src: list[int],
++        nbytes: list[int],
++        flag_dst: list[int],
++    ) -> None:
++        """Add the next piece: for peer i (in g.peers order) and copy j, dst[i * m + j] <- src[i * m + j]
++        of nbytes[j] bytes, m = len(nbytes), released by trigger k; peer i's flag is written once
++        its m copies have landed."""
++        n, m = len(self.g.peers), len(nbytes)
++        u64 = ctypes.c_uint64
++        rc = self.lib.rsdma_plan_push(
++            self.handle,
++            k,
++            (u64 * (n * m))(*dst),
++            (u64 * (n * m))(*src),
++            (u64 * m)(*nbytes),
++            self.g.engine_arr,
++            n,
++            m,
++            (u64 * n)(*flag_dst),
++        )
++        _check(rc, "rsdma_plan_push")
++
++    def start(self, stream: torch.cuda.Stream) -> None:
++        """Issue the copies now, or when `stream` reaches this point on every replay if capturing."""
++        if self.capturing:
++            _check(
++                self.lib.rsdma_plan_enqueue(
++                    self.handle, ctypes.c_void_p(stream.cuda_stream)
++                ),
++                "rsdma_plan_enqueue",
++            )
++            return
++        rc = self.lib.rsdma_plan_run(self.handle)
++        n = len(self.g.peers)
++        if rc <= -2000:
++            raise RuntimeError(
++                f"flag write {-rc - 2000} of an earlier call on slot {self.slot} did not land "
++                f"within {_timeout_s():g} s"
++            )
++        if rc <= -1000:
++            i = -rc - 1000
++            raise RuntimeError(
++                f"a copy to peer rank {self.g.peers[i % n]} (SDMA engine {self.g.engines[i % n]}) of an earlier "
++                f"call on slot {self.slot} did not land within {_timeout_s():g} s"
++            )
++        _check(rc, "rsdma_plan_run")
++
++    def release(self, k: int, stream: torch.cuda.Stream) -> None:
++        """Let the pieces gated on trigger k start once `stream` reaches this point."""
++        _check(
++            self.lib.rsdma_release(self.slot, k, ctypes.c_void_p(stream.cuda_stream)),
++            "rsdma_release",
++        )
++
++    def wait(self, stream: torch.cuda.Stream, flags: torch.Tensor, piece: int) -> None:
++        """Make `stream` wait (bounded) until every int32 in `flags` reads 1. After a failure the
++        stream moves on; the watchdog aborts (abort mode) or the next eager call raises."""
++        rc = self.lib.rsdma_wait_flags(
++            ctypes.c_void_p(stream.cuda_stream),
++            flags.data_ptr(),
++            flags.numel(),
++            _timeout_s(),
++            piece,
++            self.call,
++        )
++        _check(rc, "rsdma_wait_flags")
++
++
++class _DeviceBytes:
++    def __init__(self, ptr: int, nbytes: int):
++        self.__cuda_array_interface__ = {
++            "shape": (nbytes,),
++            "typestr": "|u1",
++            "data": (ptr, False),
++            "version": 2,
++            "strides": None,
++        }
++
++
++class _IpcWorkspace:
++    """An ipc inbox: `size` bytes of device memory per rank of a group, mapped in every rank's
++    process (_ipc_share). Offers what _inbox and _barrier use of a symmetric-memory workspace."""
++
++    def __init__(self, group_name: str, size: int):
++        self.g = _group(group_name)
++        self.size = size
++        self.bases = _ipc_share(_load(), c10d._resolve_process_group(group_name), size)
++        self.device = torch.device("cuda", torch.cuda.current_device())
++        self._bytes: dict[int, torch.Tensor] = {}
++
++    def get_buffer(
++        self, rank: int, shape, dtype: torch.dtype, storage_offset: int = 0
++    ) -> torch.Tensor:
++        if rank not in self._bytes:
++            self._bytes[rank] = torch.as_tensor(
++                _DeviceBytes(self.bases[rank], self.size), device=self.device
++            )
++        start = storage_offset * dtype.itemsize
++        end = start + math.prod(shape) * dtype.itemsize
++        if end > self.size:
++            raise ValueError(f"bytes {start}..{end} exceed the {self.size}-byte inbox")
++        return self._bytes[rank][start:end].view(dtype).view(tuple(shape))
++
++    def barrier(self, channel: int = 0, timeout_ms: int = 0) -> None:
++        self.g.barrier(timeout_ms / 1000)
++
++
++def _ipc_workspace(group_name: str, min_size: int) -> _IpcWorkspace:
++    """As get_symm_mem_workspace, for the ipc inbox: grows to at least twice its size."""
++    ws = _ipc_workspaces.get(group_name)
++    if ws is not None and ws.size >= min_size:
++        return ws
++    if torch.cuda.is_current_stream_capturing():
++        raise RuntimeError(
++            f"symm_mem's SDMA path needs a {min_size}-byte inbox, larger than the "
++            f"{0 if ws is None else ws.size} bytes allocated, and cannot allocate it during "
++            "capture: run the op once eagerly with the captured shapes before capturing it"
++        )
++    size = max(min_size, 2 * ws.size) if ws is not None else min_size
++    if ws is not None:
++        _outgrown.append(ws)
++    ws = _ipc_workspaces[group_name] = _IpcWorkspace(group_name, -(-size // 64) * 64)
++    return ws
++
++
++def _inbox(group_name: str, rank: int, world: int, regions, chunks: int):
++    """This rank's inbox: one buffer per (shape, dtype) in `regions`, each 64-byte aligned, then
++    (chunks, world) int32 flag words. Also returns every rank's inbox base address and the byte
++    offsets of the regions and of the flags."""
++    offsets, size = [], 0
++    for shape, dtype in regions:
++        offsets.append(size)
++        nbytes = math.prod(shape) * dtype.itemsize
++        size += -(-nbytes // 64) * 64
++    flag_offset = size
++    size += chunks * world * 4
++    if _inbox_mode() == "ipc":
++        ws = _ipc_workspace(group_name, size)
++    else:
++        ws = symm_mem.get_symm_mem_workspace(group_name, min_size=size)
++    bufs = [
++        ws.get_buffer(rank, tuple(shape), dtype, storage_offset=offset // dtype.itemsize)
++        for (shape, dtype), offset in zip(regions, offsets)
++    ]
++    flags = ws.get_buffer(
++        rank, (chunks, world), torch.int32, storage_offset=flag_offset // 4
++    )
++    bases = [ws.get_buffer(r, (size,), torch.uint8).data_ptr() for r in range(world)]
++    return ws, bufs, offsets, flags, bases, flag_offset
++
++
++def _barrier(ws) -> None:
++    # A peer may reach the barrier only after waiting for its slot's previous copies and for its
++    # flags, each bounded by the timeout.
++    ws.barrier(channel=0, timeout_ms=int(_timeout_s() * 3 * 1000))
++
++
++def _chunks(rows: int, row_bytes: int) -> int:
++    """Pieces per rank for `rows` rows of `row_bytes` bytes each pushed per rank: the count set by
++    TORCH_SYMM_MEM_ROCM_SDMA_CHUNKS or picked from the piece size, lowered to divide `rows`."""
++    env = _env("ROCM_SDMA_CHUNKS", "")
++    if env:
++        want = int(env)
++    else:
++        fit = rows * row_bytes // AUTO_MIN_PIECE_BYTES
++        want = 1 << (min(max(fit, 1), AUTO_MAX_CHUNKS).bit_length() - 1)
++    if not 1 <= want <= MAX_CHUNKS:
++        raise ValueError(
++            f"TORCH_SYMM_MEM_ROCM_SDMA_CHUNKS must be 1 to {MAX_CHUNKS}; got {want}"
++        )
++    return max(c for c in range(1, want + 1) if rows % c == 0)
++
++
++def _aligned(scale: torch.Tensor) -> torch.Tensor:
++    # As the default path: _scaled_mm's row-wise kernels need 16-byte aligned scales.
++    return scale if scale.data_ptr() % 16 == 0 else scale.clone()
++
++
++def _gather_rows(t: torch.Tensor, gather_dim: int, world: int):
++    """As _fused_all_gather_matmul_impl: `t` with gather_dim first, flattened to rows, and the
++    function that turns gathered rows back into the gathered tensor's shape."""
++    flat = t.movedim(gather_dim, 0)
++    leading_dims = [world] + list(flat.shape[:-1])
++
++    def unflatten(rows: torch.Tensor) -> torch.Tensor:
++        return rows.view(*leading_dims, -1).flatten(0, 1).movedim(0, gather_dim)
++
++    return flat.flatten(0, -2), unflatten
++
++
++def _all_gather_and_consume(
++    tensors: list[torch.Tensor], chunks: int, group_name: str, consume, return_A: bool
++) -> torch.Tensor | None:
++    """Gathers every rank's rows of each (rows, features) tensor in `tensors` (A, then any per-row
++    data that goes with it, such as row-wise scales) into this rank's inbox, rank r's rows at
++    r * rows. Once piece c of every rank has landed, calls consume(c, pieces): pieces[j] is the
++    (world, block, features) piece c of tensors[j]. Returns the gathered tensors[0] if return_A."""
++    lib = _load()
++    g = _group(group_name)
++    world, rank = g.world, g.rank
++    rows = tensors[0].shape[0]
++    block = rows // chunks
++    stream = torch.cuda.current_stream()
++
++    # Region j of the inbox is the gathered tensors[j].
++    regions = [((world, rows, t.shape[1]), t.dtype) for t in tensors]
++    ws, inboxes, offsets, flags, bases, flag_offset = _inbox(
++        group_name, rank, world, regions, chunks
++    )
++    row_bytes = [t.shape[1] * t.element_size() for t in tensors]
++    plan = _Plan(lib, g, chunks, len(tensors))
++    for c in range(chunks):
++        # Piece c of this rank's rows, at the same offsets in every rank's inbox; the copies'
++        # source is this rank's own inbox.
++        at = [
++            offset + (rank * rows + c * block) * size
++            for offset, size in zip(offsets, row_bytes)
++        ]
++        plan.push(
++            0,
++            [bases[p] + a for p in g.peers for a in at],
++            [bases[rank] + a for _ in g.peers for a in at],
++            [block * size for size in row_bytes],
++            [bases[p] + flag_offset + (c * world + rank) * 4 for p in g.peers],
++        )
++    flags.zero_()
++    flags[:, rank] = 1
++    for inbox, t in zip(inboxes, tensors):
++        inbox[rank].copy_(t)
++
++    # Every rank's own rows and cleared flags are in place, and its inbox is free, past this barrier.
++    _barrier(ws)
++    # Issued after the kernels above are enqueued, so the GPU runs them meanwhile; the copies
++    # wait for the release.
++    in_last_barrier = False
++    try:
++        plan.start(stream)
++        plan.release(0, stream)
++        pieces = [inbox.view(world, chunks, block, -1) for inbox in inboxes]
++        for c in range(chunks):
++            plan.wait(stream, flags[c], c)
++            consume(c, [p[:, c] for p in pieces])
++        A = inboxes[0].reshape(world * rows, -1).clone() if return_A else None
++        # Every rank waited for every piece before its last matmul, so past this barrier no copy
++        # reads or writes this call's inboxes.
++        in_last_barrier = True
++        _barrier(ws)
++    except BaseException as e:
++        if not plan.capturing:
++            _abandon(e, ws, in_last_barrier)
++        raise
++    return A
++
++
++def _produce_and_reduce_scatter(
++    rows: int,
++    out_features: int,
++    dtype: torch.dtype,
++    chunks: int,
++    reduce_op: str,
++    group_name: str,
++    produce,
++) -> torch.Tensor:
++    """Reduce-scatter of a (world * rows, out_features) product that every rank holds a partial sum
++    of: owner r gets rows r * rows onward. produce(c, partials) writes this rank's partial sums for
++    piece c of every owner's rows into partials, (world, block, out_features) of `dtype`. Returns
++    this rank's (rows, out_features) rows, summed in fp32."""
++    lib = _load()
++    g = _group(group_name)
++    world, rank = g.world, g.rank
++    block = rows // chunks
++    block_bytes = block * out_features * dtype.itemsize
++    stream = torch.cuda.current_stream()
++
++    # inbox[c, s] = sender s's partial sums for piece c of this rank's rows.
++    shape = (chunks, world, block, out_features)
++    ws, (inbox,), _, flags, bases, flag_offset = _inbox(
++        group_name, rank, world, [(shape, dtype)], chunks
++    )
++    # partials[c, r] = this rank's partial sums for piece c of owner r's rows.
++    partials = torch.empty(shape, dtype=dtype, device=inbox.device)
++    plan = _Plan(lib, g, chunks, 1)
++    for c in range(chunks):
++        # Piece c is pushed once its matmul is done: trigger c.
++        plan.push(
++            c,
++            [bases[p] + (c * world + rank) * block_bytes for p in g.peers],
++            [partials[c, p].data_ptr() for p in g.peers],
++            [block_bytes],
++            [bases[p] + flag_offset + (c * world + rank) * 4 for p in g.peers],
++        )
++    flags.zero_()
++    flags[:, rank] = 1
++    out = inbox.new_empty(rows, out_features)
++    # Every rank's inbox is free and its flags cleared past this barrier.
++    _barrier(ws)
++
++    def reduce(c: int) -> None:
++        plan.wait(stream, flags[c], c)
++        total = torch.sum(inbox[c], dim=0, dtype=torch.float32)
++        if reduce_op == "avg":
++            total /= world
++        out[c * block : (c + 1) * block] = total
++
++    in_last_barrier = False
++    try:
++        # As for the all-gather: issued while the GPU runs the kernels above; each piece waits for
++        # its release.
++        plan.start(stream)
++        for c in range(chunks):
++            produce(c, partials[c])
++            inbox[c, rank].copy_(partials[c, rank])
++            plan.release(c, stream)
++            if c > 0:
++                reduce(c - 1)
++        reduce(chunks - 1)
++        # Every rank waited for every piece from every peer, so past this barrier no copy reads
++        # `partials` or writes an inbox.
++        in_last_barrier = True
++        _barrier(ws)
++    except BaseException as e:
++        if not plan.capturing:
++            # Before `partials` goes: the copies still to run read it.
++            _abandon(e, ws, in_last_barrier)
++        raise
++    return out
++
++
++def fused_all_gather_matmul(
++    A_shard: torch.Tensor,
++    Bs: list[torch.Tensor],
++    gather_dim: int,
++    group_name: str,
++    return_A: bool = True,
++) -> tuple[torch.Tensor | None, list[torch.Tensor]]:
++    """all_gather(A_shard, gather_dim) @ B for every B in Bs, as symm_mem.fused_all_gather_matmul."""
++    world = _group(group_name).world
++    x, unflatten = _gather_rows(A_shard, gather_dim, world)
++    rows = x.shape[0]
++    chunks = _chunks(rows, x.shape[1] * x.element_size())
++    block = rows // chunks
++    outputs = [x.new_empty(world * rows, B.shape[1], dtype=B.dtype) for B in Bs]
++
++    def consume(c: int, pieces: list[torch.Tensor]) -> None:
++        # One batched GEMM over every rank's piece c.
++        for B, out in zip(Bs, outputs):
++            torch.bmm(
++                pieces[0],
++                B.expand(world, *B.shape),
++                out=out.view(world, chunks, block, -1)[:, c],
++            )
++
++    A = _all_gather_and_consume([x], chunks, group_name, consume, return_A)
++    num_calls["fused_all_gather_matmul"] += 1
++    return (unflatten(A) if A is not None else None), [
++        unflatten(out) for out in outputs
++    ]
++
++
++def fused_all_gather_scaled_matmul(
++    A_shard: torch.Tensor,
++    Bs: list[torch.Tensor],
++    A_scale: torch.Tensor,
++    B_scales: list[torch.Tensor],
++    gather_dim: int,
++    group_name: str,
++    biases: list[torch.Tensor | None],
++    result_scales: list[torch.Tensor | None],
++    out_dtypes: list[torch.dtype | None],
++    use_fast_accum: list[bool],
++) -> tuple[torch.Tensor, list[torch.Tensor]]:
++    """_scaled_mm(all_gather(A_shard, gather_dim), B, ...) for every B in Bs, as
++    symm_mem.fused_all_gather_scaled_matmul. Row-wise sharded scales are gathered with A's rows."""
++    world = _group(group_name).world
++    mode = symm_mem._check_and_verify_fp8_all_gather_scale_mode(
++        A_shard, A_scale, gather_dim, world
++    )
++    x, unflatten = _gather_rows(A_shard, gather_dim, world)
++    rows = x.shape[0]
++    chunks = _chunks(rows, x.shape[1] * x.element_size())
++    block = rows // chunks
++    outputs = [
++        x.new_empty(world * rows, B.shape[1], dtype=out_dtype or B.dtype)
++        for B, out_dtype in zip(Bs, out_dtypes)
++    ]
++    tensors = [x]
++    if mode == symm_mem._ScaleMode.ROW_WISE_SHARDED:
++        tensors.append(A_scale.movedim(gather_dim, 0).flatten(0, -2))
++    elif mode == symm_mem._ScaleMode.ROW_WISE_REPLICATED:
++        replicated = (
++            A_scale.movedim(gather_dim, 0).flatten(0, -2).reshape(world, chunks, block, -1)
++        )
++
++    def consume(c: int, pieces: list[torch.Tensor]) -> None:
++        # _scaled_mm takes matrices only: one GEMM per rank's piece c.
++        for r in range(world):
++            if mode == symm_mem._ScaleMode.ROW_WISE_SHARDED:
++                scale = _aligned(pieces[1][r])
++            elif mode == symm_mem._ScaleMode.ROW_WISE_REPLICATED:
++                scale = _aligned(replicated[r, c])
++            else:
++                scale = A_scale
++            for i, B in enumerate(Bs):
++                torch.ops.aten._scaled_mm.out(
++                    pieces[0][r],
++                    B,
++                    scale,
++                    B_scales[i],
++                    biases[i],
++                    result_scales[i],
++                    out_dtypes[i],
++                    use_fast_accum[i],
++                    out=outputs[i].view(world, chunks, block, -1)[r, c],
++                )
++
++    A = _all_gather_and_consume(tensors, chunks, group_name, consume, True)
++    num_calls["fused_all_gather_scaled_matmul"] += 1
++    return unflatten(A), [unflatten(out) for out in outputs]
++
++
++def fused_matmul_reduce_scatter(
++    A: torch.Tensor, B: torch.Tensor, reduce_op: str, scatter_dim: int, group_name: str
++) -> torch.Tensor:
++    """reduce_scatter(A @ B, reduce_op, scatter_dim), as symm_mem.fused_matmul_reduce_scatter."""
++    world = _group(group_name).world
++    # As _fused_matmul_reduce_scatter_impl: scatter_dim first, flattened to rows; owner r gets
++    # rows r * rows .. (r + 1) * rows of the result.
++    x = A.movedim(scatter_dim, 0)
++    owner_dims = list(x.shape[:-1])
++    owner_dims[0] //= world
++    x = x.flatten(0, -2).contiguous()
++    rows = x.shape[0] // world
++    chunks = _chunks(rows, B.shape[1] * x.element_size())
++    owners = x.view(world, chunks, rows // chunks, -1)
++
++    def produce(c: int, partials: torch.Tensor) -> None:
++        # One batched GEMM over piece c of every owner's rows.
++        torch.bmm(owners[:, c], B.expand(world, *B.shape), out=partials)
++
++    out = _produce_and_reduce_scatter(
++        rows, B.shape[1], x.dtype, chunks, reduce_op, group_name, produce
++    )
++    num_calls["fused_matmul_reduce_scatter"] += 1
++    return out.view(*owner_dims, B.shape[1]).movedim(0, scatter_dim).contiguous()
++
++
++def fused_scaled_matmul_reduce_scatter(
++    A: torch.Tensor,
++    B: torch.Tensor,
++    A_scale: torch.Tensor,
++    B_scale: torch.Tensor,
++    reduce_op: str,
++    scatter_dim: int,
++    group_name: str,
++    output_shape: list[int],
++    bias: torch.Tensor | None,
++    result_scale: torch.Tensor | None,
++    out_dtype: torch.dtype,
++    use_fast_accum: bool,
++) -> torch.Tensor:
++    """reduce_scatter(_scaled_mm(A, B, ...), reduce_op, scatter_dim), as
++    symm_mem.fused_scaled_matmul_reduce_scatter, for the cases should_use_scaled_matmul_reduce_scatter
++    accepts. As there, every rank's partial sum gets `bias`."""
++    world = _group(group_name).world
++    x = A.movedim(scatter_dim, 0)
++    # A reshaped from the output's leading dims only with both scatter dims 0.
++    owner_dims = list(x.shape[:-1] if A.dim() == len(output_shape) else output_shape[:-1])
++    owner_dims[0] //= world
++    x = x.flatten(0, -2).contiguous()
++    rows = x.shape[0] // world
++    chunks = _chunks(rows, B.shape[1] * out_dtype.itemsize)
++    block = rows // chunks
++    owners = x.view(world, chunks, block, -1)
++    scales = None
++    if A_scale.numel() > 1:
++        scales = (
++            A_scale.movedim(scatter_dim, 0)
++            .flatten(0, -2)
++            .contiguous()
++            .view(world, chunks, block, -1)
++        )
++
++    def produce(c: int, partials: torch.Tensor) -> None:
++        # _scaled_mm takes matrices only: one GEMM per owner's piece c.
++        for r in range(world):
++            torch.ops.aten._scaled_mm.out(
++                owners[r, c],
++                B,
++                A_scale if scales is None else _aligned(scales[r, c]),
++                B_scale,
++                bias,
++                result_scale,
++                out_dtype,
++                use_fast_accum,
++                out=partials[r],
++            )
++
++    out = _produce_and_reduce_scatter(
++        rows, B.shape[1], out_dtype, chunks, reduce_op, group_name, produce
++    )
++    num_calls["fused_scaled_matmul_reduce_scatter"] += 1
++    return out.view(*owner_dims, B.shape[1]).movedim(0, scatter_dim).contiguous()
+
+base-commit: 1d09b5ff92cf50820425fe85058bc6f6a8c2c745
+-- 
+2.34.1
+

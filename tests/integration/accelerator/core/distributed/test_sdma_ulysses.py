@@ -113,7 +113,11 @@ def exchange_mismatches(group, case, seed, rccl=False, qk_first=False, kernel_is
         dist.all_gather(parts, x.contiguous(), group=group)
         full.append(torch.cat(parts, dim=2))
     heads = [x.shape[1] // world for x in tensors]
-    sizes = ulysses.head_split(heads, groups)
+    kv = (joint_rows, 0) if front else (0, joint_rows)
+    reserved = [(0, 0), kv, kv] + [(0, 0)] * extras
+    rows = [x.shape[2] for x in tensors]
+    exchange = ulysses.Exchange.make(world, batch, HEAD_DIM, q.dtype, rows, heads, reserved, groups)
+    sizes = exchange.sizes
     counts = [torch.zeros((), dtype=torch.int64, device=device) for _ in sizes]
     calls = []
 
@@ -122,6 +126,9 @@ def exchange_mismatches(group, case, seed, rccl=False, qk_first=False, kernel_is
         calls.append(gi)
         for t, view in enumerate(views):
             off, h = sum(sizes[i][t] for i in range(gi)), sizes[gi][t]
+            if exchange.kv_whole and t in (1, 2):  # K/V whole with group 0: this group's slice of them
+                lo, hi = ulysses.kv_heads_for(sizes, gi, heads[0] // heads[1])
+                off, h = lo, hi - lo
             want = full[t][:, rank * heads[t] + off : rank * heads[t] + off + h]
             if joint and t in (1, 2):
                 own = joint[t - 1][:, off : off + h]
@@ -129,13 +136,9 @@ def exchange_mismatches(group, case, seed, rccl=False, qk_first=False, kernel_is
             counts[gi].add_((view != want).sum())
         return views[0] * 2 + 1
 
-    kv = (joint_rows, 0) if front else (0, joint_rows)
-    reserved = [(0, 0), kv, kv] + [(0, 0)] * extras
     local = [None, *joint] + [None] * extras if joint else None
     if qk_first:
         # Each head group in two sends: Q and K first, then the rest.
-        rows = [x.shape[2] for x in tensors]
-        exchange = ulysses.Exchange.make(world, batch, HEAD_DIM, q.dtype, rows, heads, reserved, groups)
         ulysses.begin(group, exchange, kernel_issue=kernel_issue)
         offsets = [0] * len(tensors)
         for gi, group_sizes in enumerate(sizes):
@@ -163,6 +166,12 @@ EXCHANGES = [
     (1, 72, 64, 6, 6, 0, 8, False, 3, True),
     # Grouped-query K/V (4 query heads per K/V head) and an extra Q-shaped tensor.
     (1, 64, 64, 8, 2, 1, 0, True, 2, False),
+    # GQA with one K/V head per rank (U2 x TP4, 64 / 8 heads): K/V travel whole with group 0, Q split in 4 / 3
+    # (uneven) groups, also on group streams; and 2 K/V heads per rank split into 4 groups (2 per K/V head).
+    (1, 96, 96, 8, 1, 0, 0, True, 4, False),
+    (1, 96, 96, 8, 1, 0, 0, True, 3, True),
+    (1, 80, 80, 8, 2, 0, 0, True, 4, False),
+    (1, 64, 64, 8, 1, 0, 8, True, 4, False),
     # Larger than every call before it: the shared buffers grow.
     (1, 1024, 1024, 5, 5, 0, 0, True, 2, False),
 ]
@@ -283,6 +292,69 @@ def _many_releases_worker(rank, world_size, init_method, releases, kernel_issue)
 
 def test_sdma_exchange_after_many_releases(accelerator_ranks, kernel_issue):
     accelerator_ranks(_many_releases_worker, world_size=2, timeout=300, args=(300, kernel_issue))
+
+
+def _relay_worker(rank, world_size, init_method, cfg, tp):
+    import os
+
+    import torch
+    import torch.distributed as dist
+
+    from xfuser.config.args import xFuserArgs
+    from xfuser.core.distributed import (
+        get_runtime_state,
+        get_ulysses_parallel_group,
+        init_distributed_environment,
+        initialize_model_parallel,
+        initialize_runtime_state,
+    )
+    from xfuser.core.distributed.parallel_state import destroy_distributed_environment, destroy_model_parallel
+    from xfuser.core.distributed.sdma import relay, ulysses
+
+    os.environ["XDIT_ULYSSES_SDMA_RELAY"] = "1"
+    try:
+        torch.cuda.set_device(rank)
+        init_distributed_environment(
+            rank=rank, world_size=world_size, local_rank=rank, distributed_init_method=init_method
+        )
+        initialize_model_parallel(classifier_free_guidance_degree=cfg, ulysses_degree=2, tensor_parallel_degree=tp)
+        engine_config, _ = xFuserArgs(
+            attention_backend=BACKEND, ulysses_degree=2, use_cfg_parallel=cfg > 1, tensor_parallel_degree=tp
+        ).create_config()
+        initialize_runtime_state(engine_config=engine_config)
+        get_runtime_state().set_attention_backend(BACKEND)
+        group = get_ulysses_parallel_group()
+        assert dist.get_world_size(group) == 2
+        assert isinstance(ulysses._transport(group), relay.RelayPair)
+        # Every rank makes the same calls, as the relay requires; each checks every element.
+        for index, case in enumerate(EXCHANGES):
+            for call in range(3):
+                wrong = exchange_mismatches(group, case, 10 * index + call)
+                assert wrong == 0, f"relayed {case}: {wrong} wrong elements"
+        world = ulysses._transport(group).w
+
+        def staging():
+            return sorted(name for name in world._buffers if name.startswith("relay_stage_"))
+
+        lanes = staging()
+        for sweep in range(2):
+            for index, case in enumerate(EXCHANGES):
+                wrong = exchange_mismatches(group, case, 1000 + 100 * sweep + index)
+                assert wrong == 0, f"relayed, interleaved {case}: {wrong} wrong elements"
+        # staging is per lane (route key without its exchange, plus signal), grown to the largest shape: the
+        # buffers are not keyed by shape, and revisiting shapes adds none
+        assert not any("Exchange(" in name for name in lanes), f"relay staging keyed by shape: {lanes[:2]}"
+        assert staging() == lanes, f"relay staging grew from {len(lanes)} to {len(staging())} buffers"
+        dist.barrier()
+    finally:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
+@pytest.mark.parametrize("world_size, cfg, tp", [(4, 2, 1), (8, 1, 4)])
+def test_relayed_pair_exchange(accelerator_ranks, world_size, cfg, tp):
+    """2-rank Ulysses groups (CFG x U2, TP4 x U2) relayed through every GPU (XDIT_ULYSSES_SDMA_RELAY=1)."""
+    accelerator_ranks(_relay_worker, world_size=world_size, timeout=900, args=(cfg, tp))
 
 
 def test_packed_exchange_over_rccl(accelerator_ranks):
@@ -482,7 +554,6 @@ def _compiled_worker(rank, world_size, init_method):
 
 
 def _usp_call(fn, x, w, mode, head_groups):
-
     previous = _configure(mode, head_groups)
     try:
         return fn(x, w)
