@@ -47,6 +47,15 @@ The script applies only the `torch/` part of the patch, and checks that it appli
 changing anything. In a PyTorch checkout, `git am rocm_sdma_async_tp.patch` applies the whole patch,
 tests included, at the `base-commit` named at the end of the patch.
 
+For torch 2.13, for example in `amdsiloai/pytorch-xdit:v26.11.2`, use
+`rocm_sdma_async_tp_torch2.13.patch`. It contains the same `torch/` changes, regenerated against
+torch 2.13.0+git3369fa2, and no tests. On torch 2.13, only the patch application and the module
+import are checked; the SDMA path itself is not validated on a GPU.
+
+```bash
+PATCH=patches/pytorch/rocm_sdma_async_tp_torch2.13.patch bash patches/pytorch/apply_to_installed_torch.sh
+```
+
 Requirements:
 - a ROCm build of torch with symmetric memory;
 - hipcc and ninja at first use (the build is cached under `~/.cache/torch_extensions`);
