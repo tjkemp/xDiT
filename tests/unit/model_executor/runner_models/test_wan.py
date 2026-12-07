@@ -115,6 +115,8 @@ def test_int8_gemms_are_enabled_for_wan22_t2v():
     _build("Wan2.2-T2V", gemm_quantization="int8")
 
 
-def test_int8_gemms_are_rejected_for_unvalidated_wan_runners():
-    with pytest.raises(ValueError, match="does not support use_int8_gemms"):
-        _build("Wan2.1-T2V", gemm_quantization="int8")
+def test_wan21_t2v_declares_aiter_int8_transformer_targets():
+    model = _build("Wan2.1-T2V", gemm_quantization="int8")
+    assert model.capabilities.use_int8_gemms is False
+    assert model.capabilities.use_aiter_int8_gemms is True
+    assert model.settings.int8_gemm_module_list == ["transformer.blocks"]

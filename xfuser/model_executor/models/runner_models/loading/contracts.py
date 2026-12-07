@@ -546,6 +546,8 @@ def select_runtime_quantization(
         QuantizationFormat.INT8,
     ):
         backend = QuantizationBackend.TORCHAO if cuda_active else QuantizationBackend.AITER
+    elif format_ is QuantizationFormat.INT8:
+        backend = QuantizationBackend.TORCHAO if cuda_active else QuantizationBackend.AITER
     else:
         backend = QuantizationBackend.TORCHAO
     return format_, backend

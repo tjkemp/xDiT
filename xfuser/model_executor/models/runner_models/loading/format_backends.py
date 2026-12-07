@@ -268,16 +268,17 @@ def _probe_aiter_a6w4_apis(
 def _probe_aiter_int8_apis(
     gcn_arch_probe: Callable[[], str | None] | None = None,
 ) -> tuple[bool, str | None]:
-    """Probe AITER's signed-INT8 path of gemm_a8w8_bpreshuffle."""
+    """Probe AITER's 4-wave INT8 FlyDSL kernel that xFuserAiterInt8Linear compiles."""
     try:
-        aiter = import_module("aiter")
-        four_wave = import_module("aiter.ops.flydsl.gemm_a8w8_bpreshuffle_4wave")
+        import_module("aiter")
+        kernel = import_module("aiter.ops.flydsl.kernels.gemm_a8w8_int8_4wave")
+        shim = import_module("aiter.ops.flydsl.kernels.tensor_shim")
         shuffle = import_module("aiter.ops.shuffle")
     except Exception as exc:
         return False, f"AITER INT8 import probe failed: {type(exc).__name__}: {exc}"
     required = (
-        ("gemm_a8w8_bpreshuffle", getattr(aiter, "gemm_a8w8_bpreshuffle", None)),
-        ("supports_4wave_int8_shape", getattr(four_wave, "supports_4wave_int8_shape", None)),
+        ("compile_int8_gemm_4w", getattr(kernel, "compile_int8_gemm_4w", None)),
+        ("_run_compiled", getattr(shim, "_run_compiled", None)),
         ("shuffle_weight", getattr(shuffle, "shuffle_weight", None)),
     )
     missing = [name for name, value in required if not callable(value)]
@@ -480,6 +481,7 @@ def probe_format_backend_capabilities(
     aiter_int8_fsdp, aiter_int8_fsdp_reason = (
         _result(fsdp_probe("aiter_int8")) if aiter_int8 else (False, aiter_int8_reason)
     )
+    aiter_int8_fsdp, aiter_int8_fsdp_reason = _result(fsdp_probe("mxfp4")) if aiter_int8 else (False, aiter_int8_reason)
     return FormatBackendCapabilities(
         torchao_nvfp4=nvfp4,
         aiter_mxfp4=mxfp4,
@@ -791,6 +793,7 @@ class AiterInt8BackendAdapter(FormatBackendAdapter):
         *,
         device,
         filter_fn=None,
+        offload_to_cpu=False,
         **kwargs,
     ):
         from xfuser.core.utils.runner_utils import (
@@ -801,6 +804,7 @@ class AiterInt8BackendAdapter(FormatBackendAdapter):
             module,
             device=device,
             filter_fn=filter_fn,
+            offload_to_cpu=offload_to_cpu,
         )
 
 

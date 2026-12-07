@@ -1078,8 +1078,13 @@ class xFuserModel(abc.ABC):
         return None  # torch default (auto)
 
     def _prefer_blockwise_compile(self) -> bool:
-        """Compile per block even without FSDP or caching, for forwards that sync to host outside the block loop."""
-        return False
+        """Compile per block even without FSDP or caching, for forwards that sync to host outside the block loop.
+
+        XDIT_CROSS_KV_CACHE=1 also compiles per block: the cross-attention K/V cache keys on text states the
+        transformer's own (eager) forward keeps per prompt."""
+        from xfuser.model_executor.layers.cross_kv_cache import ACTIVE
+
+        return ACTIVE or os.environ.get("XDIT_BLOCKWISE_COMPILE", "0") == "1"
 
     def _mark_cudagraph_steps(self, component: torch.nn.Module) -> None:
         """Tell CUDA Graphs where one inference step ends, so the next may reuse its buffers.
@@ -1392,6 +1397,13 @@ class xFuserModel(abc.ABC):
                 log(f"Captured {len(capture.calls)} PipeFusion stage signature(s).", log_from_all_processes=True)
                 self._reset_pipefusion_compile_state(stages)
 
+        if os.environ.get("XFUSER_INDUCTOR_AUTOTUNE_REDUCTIONS") != "1":
+            # Inductor benchmarks the RBLOCK candidates of a reduction at its first launch, and does
+            # not cache the choice when dynamic RBLOCK scaling added the candidate. Each process can
+            # then pick a different RBLOCK, so LayerNorms sum in a different order and videos differ
+            # from run to run. One heuristic config per reduction keeps runs bit-identical.
+            torch._inductor.config.test_configs.force_filter_reduction_configs = True
+            torch._inductor.config.dynamic_scale_rblock = False
         for name, module in components.items():
             kwargs = compile_kwargs
             if usp_sdma.uses_sdma() and name in self.settings.transformer_attr_names:
@@ -1739,6 +1751,9 @@ class xFuserModel(abc.ABC):
     def prepare_run(self, input_args: dict) -> None:
         """Prepare model state before a pipeline invocation."""
         self._vae_manager.prepare_run(self._decoding_vaes(), input_args)
+        from xfuser.model_executor.layers import cross_kv_cache
+
+        cross_kv_cache.clear()  # a generation never reuses another's text K/V
         # Warmups advance the step counter too, so each invocation starts the schedules at step 0.
         if runtime_state_is_initialized():
             get_runtime_state().reset_step_counter()

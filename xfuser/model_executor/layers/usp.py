@@ -1,3 +1,5 @@
+import os
+
 # This file implements USP with torch version >= '2.5.0'
 import functools
 from typing import Optional, Tuple
@@ -311,7 +313,13 @@ def _ft_c_output_all_to_all(x):
     assert s % world_size == 0, "s must be divisible by world_size, got {} and {}".format(s, world_size)
 
     x = x.permute(2, 0, 1, 3).contiguous()
-    x = _sdpa_all_to_all_single(x)
+    if os.environ.get("XDIT_SDMA_OUTPUT_A2A", "0") == "1":
+        # On the SDMA engines (core/distributed/sdma/output_a2a.py), same bytes as the RCCL all-to-all.
+        from xfuser.core.distributed.sdma import output_a2a  # noqa: F401  (registers the op)
+
+        x = torch.ops.xfuser.sdma_output_all_to_all(x)
+    else:
+        x = _sdpa_all_to_all_single(x)
     x = x.reshape(world_size, s // world_size, b, -1, d).permute(2, 0, 3, 1, 4).reshape(b, -1, s // world_size, d)
     return x
 
@@ -721,6 +729,7 @@ def usp_fused_a2a_input_role(
     role,
     pending=None,
     valid_kv_len=None,
+    row_scale=None,
 ):
     """Submit one sequence-major Wan role to the active Ulysses A2A input hop."""
     return fused_a2a_input_role(
@@ -730,23 +739,26 @@ def usp_fused_a2a_input_role(
         get_ulysses_parallel_rank(),
         pending,
         valid_kv_len,
+        row_scale,
     )
 
 
-def usp_fused_a2a_input_q(input, valid_kv_len=None):
+def usp_fused_a2a_input_q(input, valid_kv_len=None, row_scale=None):
     return usp_fused_a2a_input_role(
         input,
         0,
         valid_kv_len=valid_kv_len,
+        row_scale=row_scale,
     )
 
 
-def usp_fused_a2a_input_k(input, pending, valid_kv_len=None):
+def usp_fused_a2a_input_k(input, pending, valid_kv_len=None, row_scale=None):
     return usp_fused_a2a_input_role(
         input,
         1,
         pending,
         valid_kv_len,
+        row_scale,
     )
 
 

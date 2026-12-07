@@ -1,4 +1,5 @@
 import functools
+import math
 from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
@@ -14,21 +15,67 @@ from diffusers.models.transformers.transformer_flux3 import (
 
 from xfuser.core.attention.spec import EXACT_KV_TOKENS_KEY, EXACT_Q_TOKENS_KEY
 from xfuser.core.distributed import (
+    get_ring_parallel_world_size,
     get_runtime_state,
     get_sequence_parallel_rank,
     get_sequence_parallel_world_size,
     get_ulysses_parallel_group,
+    get_ulysses_parallel_world_size,
+)
+from xfuser.core.distributed.attention_a2a import (
+    fused_a2a_pad_multiple,
+    get_fused_a2a_hadamard_placement,
+    get_fused_a2a_mode,
+    get_fused_a2a_profile,
 )
 from xfuser.core.distributed.fp8_comms import register_fp8_comms_eligible_modules
 from xfuser.model_executor.layers import usp_sdma
+from xfuser.model_executor.layers.aiter_int8_linear import (
+    quantize_shared_input,
+    rope_pairs,
+    xFuserAiterInt8Linear,
+)
+from xfuser.model_executor.layers.fused_qk_norm_rope_wan_flydsl import wan_flydsl_hadamard
 from xfuser.model_executor.layers.fused_qkv_norm_rope_flux3_flydsl import qkv_norm_rope_pack
-from xfuser.model_executor.layers.usp import USP, attention
+from xfuser.model_executor.layers.monokernel import (
+    MONOKERNEL,
+    MONOKERNEL_HADAMARD,
+    monokernel_profiles,
+    monokernel_rows_multiple,
+)
+from xfuser.model_executor.layers.mxfp6_linear import xFuserMXFP6Linear
+from xfuser.model_executor.layers.usp import USP, _ft_c_output_all_to_all, attention
 from xfuser.model_executor.models.transformers.transformers_utils import (
     PerCallCache,
     StaticBlockInputs,
     chunk_and_pad_sequence,
     gather_and_unpad,
 )
+
+
+def _attention_a2a_active() -> bool:
+    """Whether sharded stages send Q/K/V through the Attention A2A input hop."""
+    return (
+        get_fused_a2a_mode() > 0
+        and get_ulysses_parallel_world_size() > 1
+        and get_ring_parallel_world_size() == 1
+        and not get_runtime_state().runtime_config.use_sparseattn_head_balance
+    )
+
+
+def _sp_pad(seq_len: int, sp_world_size: int) -> int:
+    """Rows that pad a sharded stage to equal chunks, which the Attention A2A layouts
+    (and the monokernel's tiled K/V layouts) need in whole row tiles per rank."""
+    multiple = sp_world_size
+    if _attention_a2a_active():
+        multiple = fused_a2a_pad_multiple(sp_world_size)
+        if MONOKERNEL:
+            multiple = math.lcm(multiple, sp_world_size * monokernel_rows_multiple(get_fused_a2a_profile()))
+    return (multiple - seq_len % multiple) % multiple
+
+
+def _project(linear, hidden_states, shared):
+    return linear(hidden_states) if shared is None else linear(hidden_states, quantized=shared)
 
 
 class xFuserFlux3AttnProcessor:
@@ -46,6 +93,11 @@ class xFuserFlux3AttnProcessor:
     stage's prompt tokens, over the padded sequence, for backends that select KV
     blocks: their keys and their own query rows are computed exactly. Every other
     backend ignores it.
+
+    With Attention A2A active, sharded stages send Q/K/V through its quantized input hop.
+    With XFUSER_MONOKERNEL=1 and a fused AITER INT8 Q/K/V projection, AITER's pre-attention
+    monokernel runs the projection, the Q/K prep and the hop in one launch; the transformer
+    then also sets ``rope_pairs``, the stage's RoPE tables per rotation pair.
     """
 
     def __init__(self, text_only: bool = False):
@@ -53,6 +105,7 @@ class xFuserFlux3AttnProcessor:
         self.local = False
         self.text_only = text_only
         self.exact_tokens: Optional[torch.Tensor] = None
+        self.rope_pairs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
 
     def _backend(self):
         # The prompt is 80-512 tokens: too few KV blocks for a backend that selects blocks, so a
@@ -78,36 +131,115 @@ class xFuserFlux3AttnProcessor:
         if attention_mask is not None:
             raise NotImplementedError("FLUX.3 attention takes no mask.")
 
-        query, key, value = _get_qkv_projections(attn, hidden_states)
-
-        query = query.unflatten(-1, (attn.heads, -1))
-        key = key.unflatten(-1, (attn.heads, -1))
-        value = value.unflatten(-1, (attn.heads, -1))
-        query, key, value = self._norm_rope(attn, query, key, value, image_rotary_emb)
-
-        query = query.transpose(1, 2)
-        key = key.transpose(1, 2)
-        value = value.transpose(1, 2)
-
-        if self.local:
-            hidden_states = attention(query, key, value, backend=self._backend())
+        activation_dtype = hidden_states.dtype
+        attention_a2a = not self.local and _attention_a2a_active()
+        if attention_a2a and image_rotary_emb is not None and self._monokernel_eligible(attn):
+            hidden_states = self._monokernel(attn, hidden_states, image_rotary_emb)
         else:
-            hidden_states = USP(
-                query,
-                key,
-                value,
-                attn_layer=attn,
-                backend=self._backend(),
-                attention_kwargs=self._attention_kwargs(),
-                combine_qkv_a2a=True,
-            )
+            query, key, value = self._projections(attn, hidden_states)
+
+            query = query.unflatten(-1, (attn.heads, -1))
+            key = key.unflatten(-1, (attn.heads, -1))
+            value = value.unflatten(-1, (attn.heads, -1))
+            query, key, value = self._norm_rope(attn, query, key, value, image_rotary_emb)
+            if attention_a2a:
+                if get_fused_a2a_hadamard_placement() != "none":
+                    query = wan_flydsl_hadamard(query)
+                    key = wan_flydsl_hadamard(key)
+                # A fused Q/K/V projection leaves V a strided slice; the input hop reads whole rows.
+                value = value.contiguous()
+
+            query = query.transpose(1, 2)
+            key = key.transpose(1, 2)
+            value = value.transpose(1, 2)
+
+            if self.local:
+                hidden_states = attention(query, key, value, backend=self._backend())
+            else:
+                hidden_states = USP(
+                    query,
+                    key,
+                    value,
+                    attn_layer=attn,
+                    backend=self._backend(),
+                    attention_kwargs=self._attention_kwargs(),
+                    combine_qkv_a2a=True,
+                    attention_a2a_enabled=attention_a2a,
+                )
 
         hidden_states = hidden_states.transpose(1, 2).flatten(2, 3)
-        hidden_states = hidden_states.to(query.dtype)
+        hidden_states = hidden_states.to(activation_dtype)
 
         hidden_states = attn.to_out[0](hidden_states)
         hidden_states = attn.to_out[1](hidden_states)
         return hidden_states
+
+    @staticmethod
+    def _projections(attn, hidden_states):
+        if attn.fused_projections:
+            return _get_qkv_projections(attn, hidden_states)
+        linears = (attn.to_q, attn.to_k, attn.to_v)
+        shared = quantize_shared_input(linears, hidden_states)
+        return tuple(_project(linear, hidden_states, shared) for linear in linears)
+
+    @staticmethod
+    def _monokernel_gemm(attn) -> Optional[str]:
+        """The monokernel host for this attention's fused Q/K/V projection, or None."""
+        qkv = getattr(attn, "to_qkv", None)
+        if isinstance(qkv, xFuserAiterInt8Linear):
+            return "int8"
+        if isinstance(qkv, xFuserMXFP6Linear) and hasattr(qkv, "weight_packed_host"):
+            return "a6w6"
+        return None
+
+    @classmethod
+    def _monokernel_eligible(cls, attn) -> bool:
+        return (
+            MONOKERNEL
+            and attn.fused_projections
+            and cls._monokernel_gemm(attn) is not None
+            and get_fused_a2a_hadamard_placement() in MONOKERNEL_HADAMARD
+            and get_fused_a2a_profile() in monokernel_profiles()
+        )
+
+    def _monokernel(self, attn, hidden_states, image_rotary_emb):
+        """[b, heads, s, d] attention output; FLUX.3's prep is a per-head RMSNorm, interleaved
+        RoPE, no bias and the profile's Q/K Hadamard."""
+        qkv = attn.to_qkv
+        gemm = self._monokernel_gemm(attn)
+        x_2d = hidden_states.reshape(-1, qkv.in_features).contiguous()
+        if gemm == "a6w6":
+            x_quantized, x_scale = torch.ops.xfuser.mxfp6_quantize(x_2d)
+            weight, weight_scale = qkv.weight_packed_host, qkv.weight_scale_host
+        else:
+            x_quantized, x_scale = torch.ops.xfuser.aiter_int8_quantize_rows(x_2d)
+            weight, weight_scale = qkv.weight_int8, qkv.weight_scale
+        pairs = self.rope_pairs
+        if pairs is None:
+            pairs = rope_pairs(image_rotary_emb[0], image_rotary_emb[1], attn.head_dim)
+        eps = attn.norm_q.eps if attn.norm_q.eps is not None else torch.finfo(torch.float32).eps
+        output = torch.ops.xfuser.monokernel_attention(
+            x_quantized,
+            x_scale,
+            weight,
+            weight_scale,
+            None,
+            attn.norm_q.weight,
+            attn.norm_k.weight,
+            pairs[0],
+            pairs[1],
+            attn.heads,
+            "rms_per_head",
+            "interleaved",
+            get_fused_a2a_hadamard_placement() == "preprocess",
+            eps,
+            self.valid_kv_len,
+            get_fused_a2a_profile(),
+            x_2d.shape[0],
+            qkv.in_features,
+            gemm,
+        )
+        return _ft_c_output_all_to_all(output.transpose(1, 2))
 
     @staticmethod
     def _norm_rope(attn, query, key, value, image_rotary_emb):
@@ -175,9 +307,9 @@ def flux3_attn_modules(transformer) -> list[torch.nn.Module]:
 class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
     """Sequence-parallel FLUX.3 transformer.
 
-    Every sequence is padded at its end to a multiple of the SP degree and split
-    evenly across ranks, so after the Ulysses all-to-all the pad is a uniform
-    suffix that ``valid_kv_len`` removes:
+    Every sequence is padded at its end to a multiple of the SP degree (of whole row
+    tiles per rank under Attention A2A) and split evenly across ranks, so after the
+    Ulysses all-to-all the pad is a uniform suffix that ``valid_kv_len`` removes:
 
     - Per-mode blocks: the text, image and reference-image streams are attended
       separately. The image and reference streams are sharded, then gathered. A
@@ -267,6 +399,12 @@ class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
             self._exact_tokens[key] = exact_tokens
         return exact_tokens
 
+    def _monokernel_rope_pairs(self, rotary_emb: Tuple[torch.Tensor, torch.Tensor]):
+        """A stage's RoPE tables for the monokernel, built once per forward instead of per block."""
+        if not (MONOKERNEL and _attention_a2a_active()):
+            return None
+        return rope_pairs(rotary_emb[0], rotary_emb[1], self.config.attention_head_dim)
+
     def _run_mode_blocks(
         self,
         name: str,
@@ -280,7 +418,7 @@ class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
         processor.local = local
         sp_world_size = get_sequence_parallel_world_size()
         seq_len = hidden_states.shape[1]
-        pad = 0 if local else (sp_world_size - seq_len % sp_world_size) % sp_world_size
+        pad = 0 if local else _sp_pad(seq_len, sp_world_size)
         processor.valid_kv_len = seq_len if pad else None
         if not local:
             sp_rank = get_sequence_parallel_rank()
@@ -289,6 +427,7 @@ class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
 
         temb_mod = self._modulation(f"{name}.mod", mod_row, hidden_states.shape[1])
         rotary_emb = self._rotary(name, rotary_emb)
+        processor.rope_pairs = None if local else self._monokernel_rope_pairs(rotary_emb)
         for block in blocks:
             hidden_states = block(hidden_states, temb_mod, rotary_emb)
         return hidden_states if local else gather_and_unpad(hidden_states, pad, dim=1)
@@ -391,7 +530,7 @@ class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
 
         sp_rank = get_sequence_parallel_rank()
         sp_world_size = get_sequence_parallel_world_size()
-        pad = (sp_world_size - joint_seq_len % sp_world_size) % sp_world_size
+        pad = _sp_pad(joint_seq_len, sp_world_size)
         self._joint_processor.valid_kv_len = joint_seq_len if pad else None
         self._joint_processor.exact_tokens = self._joint_exact_tokens(
             txt_seq_len, joint_seq_len + pad, joint_states.device
@@ -400,6 +539,7 @@ class xFuserFlux3Transformer2DWrapper(Flux3Transformer2DModel):
         joint_rotary_emb = self._rotary(
             "joint", tuple(chunk_and_pad_sequence(r, sp_rank, sp_world_size, pad, dim=0) for r in joint_rotary_emb)
         )
+        self._joint_processor.rope_pairs = self._monokernel_rope_pairs(joint_rotary_emb)
 
         # Text tokens of this rank's chunk: the leading part, possibly none.
         chunk_len = joint_states.shape[1]

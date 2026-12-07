@@ -58,6 +58,7 @@ def _mxfp6_gemm_prequantized(
     out_features: int,
     in_features: int,
 ) -> torch.Tensor:
+    """The A6W6 GEMM on activations already packed as ``quant_mxfp6_gemm`` packs them."""
     return require_aiter(_A6W6).gemm_a6w6(
         activation_packed,
         weight_packed,
@@ -87,8 +88,29 @@ def _(
     )
 
 
+@torch.library.custom_op("xfuser::mxfp6_quantize", mutates_args=())
+def mxfp6_quantize(input_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The activations as the A6W6 GEMMs take them: packed codes and E8M0 scales."""
+    return require_aiter(_A6W6).quant_mxfp6_gemm(input_2d)
+
+
+@mxfp6_quantize.register_fake
+def _(input_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    packed, scale = require_aiter(_A6W6).mxfp6_gemm_pack_size(input_2d.shape[0], input_2d.shape[1])
+    return (
+        input_2d.new_empty(packed, dtype=torch.uint8),
+        input_2d.new_empty(scale, dtype=torch.uint8),
+    )
+
+
 class xFuserMXFP6Linear(nn.Module):
-    """Drop-in BF16 linear using AITER's MXFP6 A6W6 GEMM."""
+    """Drop-in BF16 linear using AITER's MXFP6 A6W6 GEMM.
+
+    ``host_layout`` also packs the weight's rows in the order AITER's A6W6 monokernel host
+    takes them (``weight_packed_host``, ``weight_scale_host``), for a fused Q/K/V
+    projection the pre-attention monokernel runs. It needs the full-precision weight, so
+    it is packed when the weight is quantized.
+    """
 
     prequantized_input_codec = MXFP6
 
@@ -99,6 +121,7 @@ class xFuserMXFP6Linear(nn.Module):
         bias: bool = True,
         device=None,
         dtype=None,
+        host_layout: bool = False,
     ) -> None:
         super().__init__()
         dtype = torch.bfloat16 if dtype is None else dtype
@@ -110,6 +133,7 @@ class xFuserMXFP6Linear(nn.Module):
 
         self.in_features = in_features
         self.out_features = out_features
+        self.host_layout = host_layout
         factory_kwargs = {"device": device, "dtype": dtype}
         self.weight = nn.Parameter(torch.empty((out_features, in_features), **factory_kwargs))
         if bias:
@@ -138,10 +162,9 @@ class xFuserMXFP6Linear(nn.Module):
         return incoming.device if current.device.type == "meta" else current.device
 
     def _remove_packed_state(self) -> None:
-        if hasattr(self, "weight_packed"):
-            delattr(self, "weight_packed")
-        if hasattr(self, "weight_scale"):
-            delattr(self, "weight_scale")
+        for name in ("weight_packed", "weight_scale", "weight_packed_host", "weight_scale_host"):
+            if hasattr(self, name):
+                delattr(self, name)
 
     def _install_packed_state(
         self,
@@ -197,8 +220,18 @@ class xFuserMXFP6Linear(nn.Module):
             raise RuntimeError("MXFP6 full-precision weight is unavailable")
         if self._is_fsdp_managed_parameter(self.weight):
             raise RuntimeError("Quantize MXFP6 weights before fully_shard")
-        weight_packed, weight_scale = require_aiter(_A6W6).quant_mxfp6_gemm(self.weight)
+        a6w6 = require_aiter(_A6W6)
+        host = None
+        if self.host_layout:
+            from aiter.ops.flydsl.kernels.gemm_a6w6_4wave_host import host_weight_order
+
+            order = host_weight_order(self.out_features).to(self.weight.device)
+            host = a6w6.quant_mxfp6_gemm(self.weight.detach()[order].contiguous())
+        weight_packed, weight_scale = a6w6.quant_mxfp6_gemm(self.weight)
         self._install_packed_state(weight_packed, weight_scale)
+        if host is not None:
+            self.register_buffer("weight_packed_host", host[0], persistent=False)
+            self.register_buffer("weight_scale_host", host[1], persistent=False)
 
     def _load_from_state_dict(
         self,
@@ -290,7 +323,25 @@ class xFuserMXFP6Linear(nn.Module):
             error_msgs,
         )
 
-    def forward(self, input: torch.Tensor) -> torch.Tensor:
+    def forward(self, input: torch.Tensor, quantized=None) -> torch.Tensor:
+        """``quantized``: ``(packed, scale)`` of ``input`` as ``quant_mxfp6_gemm`` packs it
+        (``input`` then only gives the shape)."""
+        if quantized is not None:
+            if not hasattr(self, "weight_packed"):
+                self._quantize_weights()
+            rows = input.numel() // self.in_features
+            output = torch.ops.xfuser.mxfp6_gemm_prequantized(
+                quantized[0],
+                quantized[1],
+                self.weight_packed,
+                self.weight_scale,
+                rows,
+                self.out_features,
+                self.in_features,
+            )
+            if self.bias is not None:
+                output = output + self.bias
+            return output.reshape(*input.shape[:-1], self.out_features)
         if input.shape[-1] != self.in_features:
             raise ValueError(f"MXFP6 input has {input.shape[-1]} features, expected {self.in_features}")
         if input.dtype != torch.bfloat16:

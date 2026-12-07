@@ -438,22 +438,51 @@ def _replace_linear_leaves(
     return replaced
 
 
+@functools.cache
+def _qkv_fusion_attention_types() -> tuple[type, ...]:
+    from diffusers.models.transformers.transformer_wan import WanAttention
+
+    types = [WanAttention]
+    try:
+        from diffusers.models.transformers.transformer_flux3 import Flux3Attention
+    except ImportError:  # diffusers releases without FLUX.3
+        pass
+    else:
+        types.append(Flux3Attention)
+    return tuple(types)
+
+
+def _fuse_self_attention_qkv(module: torch.nn.Module) -> None:
+    """With XFUSER_FUSE_QKV=1 (alias XFUSER_WAN_FUSE_QKV=1), give a Wan or FLUX.3
+    self-attention one Q/K/V projection."""
+    if "1" not in (os.environ.get("XFUSER_FUSE_QKV"), os.environ.get("XFUSER_WAN_FUSE_QKV")):
+        return
+    if not isinstance(module, _qkv_fusion_attention_types()) or getattr(module, "is_cross_attention", False):
+        return
+    module.fuse_projections()
+    del module.to_q, module.to_k, module.to_v
+
+
 def quantize_linear_layers_to_aiter_int8(
     model: torch.nn.Module,
     filter_fn: Optional[Callable[[torch.nn.Module, str], bool]] = None,
     device: torch.device | str | None = None,
+    offload_to_cpu: bool = False,
 ) -> int:
     """Replace the Linear leaves AITER's INT8 GEMM supports with xFuserAiterInt8Linear."""
-    from aiter.ops.flydsl.gemm_a8w8_bpreshuffle_4wave import supports_4wave_int8_shape
+    from xfuser.model_executor.layers.aiter_int8_linear import (
+        supports_aiter_int8_linear,
+        xFuserAiterInt8Linear,
+    )
 
-    from xfuser.model_executor.layers.aiter_int8_linear import xFuserAiterInt8Linear
+    for module in list(model.modules()):
+        _fuse_self_attention_qkv(module)
 
     def select(module: torch.nn.Linear, name: str) -> bool:
         return (
             not _weight_is_torchao_quantized(module)
             and (filter_fn is None or filter_fn(module, name))
-            # M is only known per call, where the GEMM checks it.
-            and supports_4wave_int8_shape(0, module.out_features, module.in_features)
+            and supports_aiter_int8_linear(module.in_features, module.out_features)
         )
 
     def make_layer(module: torch.nn.Linear) -> torch.nn.Module:
@@ -466,7 +495,7 @@ def quantize_linear_layers_to_aiter_int8(
         )
         return layer.train(module.training)
 
-    return _replace_linear_leaves(model, make_layer, select, device)
+    return _replace_linear_leaves(model, make_layer, select, device, offload_to_cpu=offload_to_cpu)
 
 
 def quantize_linear_layers_to_fp8(
@@ -569,6 +598,23 @@ def _layer_uses_fp8_override(
     return False
 
 
+def _post_attn_projection(full_name: str) -> bool:
+    """XDIT_POST_ATTN_MONO=1 with the monokernel: a self-attention's output projection is also packed in the A6W6
+    host's layout, for the post-attention monokernel."""
+    import os
+
+    from xfuser.model_executor.layers.monokernel import MONOKERNEL
+
+    if not MONOKERNEL:
+        return False
+    if os.environ.get("XDIT_POST_ATTN_MONO", "0") == "1" and full_name.endswith("attn1.to_out.0"):
+        return True
+    # XDIT_FUSED_NORMS: the cross-attention projections run on the host GEMM (bias, residual in the epilogue).
+    return os.environ.get("XDIT_FUSED_NORMS", "0") == "1" and (
+        full_name.endswith("attn2.to_q") or full_name.endswith("attn2.to_out.0")
+    )
+
+
 def quantize_linear_layers_to_fp6(
     model: torch.nn.Module,
     parent_name: str = "",
@@ -581,11 +627,16 @@ def quantize_linear_layers_to_fp6(
     The source module remains fully intact until the packed replacement is
     installed. ``device`` is the transient packing/final device;
     ``offload_to_cpu`` evicts each converted leaf immediately after packing.
-    Returns the number of leaves replaced.
+    Returns the number of leaves replaced. With XFUSER_FUSE_QKV=1 a self-attention's
+    Q/K/V projections are fused first, and with the monokernel on the fused projection is
+    also packed for its A6W6 host.
     """
 
+    from xfuser.model_executor.layers.fused_ffn import is_fused_ffn_layer
+    from xfuser.model_executor.layers.monokernel import MONOKERNEL
     from xfuser.model_executor.layers.mxfp6_linear import xFuserMXFP6Linear
 
+    _fuse_self_attention_qkv(model)
     replaced = 0
     for name, module in list(model.named_children()):
         full_name = f"{parent_name}.{name}" if parent_name else name
@@ -601,6 +652,9 @@ def quantize_linear_layers_to_fp6(
                 bias=module.bias is not None,
                 device="meta",
                 dtype=weight.dtype,
+                host_layout=(MONOKERNEL and name == "to_qkv" and module.out_features % 384 == 0)
+                or _post_attn_projection(full_name)
+                or is_fused_ffn_layer(full_name),
             )
             fp6_layer.train(module.training)
             fp6_layer.load_and_quantize_weights(weight, bias, device=device)
