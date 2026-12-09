@@ -42,6 +42,12 @@ _relays: Dict[Tuple[int, ...], "RelayPair"] = {}
 _side: Dict[torch.device, torch.cuda.Stream] = {}
 
 
+def reset() -> None:
+    """Forget every RelayPair, before the process groups are destroyed: a RelayPair keeps its process
+    group and the world group's PeerGroup, which transport.close_all() releases."""
+    _relays.clear()
+
+
 def requested() -> bool:
     return envs.environment_variables["XDIT_ULYSSES_SDMA_RELAY"]().strip() == "1"
 

@@ -51,6 +51,13 @@ def enabled() -> bool:
     return envs.environment_variables["XDIT_TP_RELAY"]().strip() == "1"
 
 
+def reset() -> None:
+    """Forget every TPRelay, before the process groups are destroyed: a TPRelay is cached under its TP
+    group's name, which a parallel state set up again can reuse, and uses the world group's PeerGroup,
+    which transport.close_all() releases."""
+    _relays.clear()
+
+
 @functools.lru_cache(maxsize=None)
 def _wait_kernel():
     import triton

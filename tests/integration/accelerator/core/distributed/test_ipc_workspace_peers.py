@@ -34,7 +34,11 @@ def _workspace_worker(rank, world_size, init_method):
             ws.barrier()
         dist.barrier()
     finally:
-        dist.destroy_process_group()
+        from xfuser.core.distributed.parallel_state import destroy_distributed_environment, destroy_model_parallel
+
+        # Releases the SDMA state cached under the group's name while the group still works.
+        destroy_model_parallel()
+        destroy_distributed_environment()
 
 
 @pytest.mark.parametrize("world_size", [2, 4])
@@ -48,10 +52,15 @@ def _torch_sdma_worker(rank, world_size, init_method):
     import torch
     import torch.distributed as dist
 
+    # Restored below: the rank pool runs the next test bodies in these processes.
+    saved_env = {name: os.environ.get(name) for name in ("TORCH_SYMM_MEM_ENABLE_ROCM_SDMA", "XDIT_TP_IPC_WORKSPACE")}
     os.environ["TORCH_SYMM_MEM_ENABLE_ROCM_SDMA"] = "1"
     os.environ["XDIT_TP_IPC_WORKSPACE"] = "1"
     rocm_sdma = pytest.importorskip("torch.distributed._symmetric_memory._rocm_sdma")
     import torch.distributed._symmetric_memory as symm_mem
+
+    saved_symm_mem = (symm_mem.get_symm_mem_workspace, symm_mem.rendezvous)
+    saved_inbox = (rocm_sdma._inbox, getattr(rocm_sdma, "_xfuser_orig_inbox", None))
 
     from xfuser.core.distributed import ipc_workspace
 
@@ -81,7 +90,19 @@ def _torch_sdma_worker(rank, world_size, init_method):
         rocm_sdma.raise_if_failed()
         dist.barrier()
     finally:
-        dist.destroy_process_group()
+        from xfuser.core.distributed.parallel_state import destroy_distributed_environment, destroy_model_parallel
+
+        # Releases the SDMA state cached under the group's name while the group still works.
+        destroy_model_parallel()
+        destroy_distributed_environment()
+        symm_mem.get_symm_mem_workspace, symm_mem.rendezvous = saved_symm_mem
+        rocm_sdma._inbox, rocm_sdma._xfuser_orig_inbox = saved_inbox
+        ipc_workspace._enabled = None  # read again from the restored environment
+        for name, value in saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 def test_torch_sdma_ops_on_the_ipc_workspace(accelerator_ranks):

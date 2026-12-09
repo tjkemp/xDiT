@@ -49,7 +49,11 @@ def _worker(rank, world_size, init_method, chunks, trigger, batch=1):
             assert error <= TOLERANCE, f"call {call}: relative error {error:.3e}"
         torch.cuda.synchronize()
     finally:
-        dist.destroy_process_group()
+        from xfuser.core.distributed.parallel_state import destroy_distributed_environment, destroy_model_parallel
+
+        # Releases the SDMA state cached under the group's name while the group still works.
+        destroy_model_parallel()
+        destroy_distributed_environment()
 
 
 @pytest.mark.parametrize("trigger", ["gpu", "host"])
@@ -101,7 +105,11 @@ def _lost_flag_worker(rank, world_size, init_method):
         else:
             sdma.raise_if_waits_gave_up(group_name)
     finally:
-        dist.destroy_process_group()
+        from xfuser.core.distributed.parallel_state import destroy_distributed_environment, destroy_model_parallel
+
+        # Releases the SDMA state cached under the group's name while the group still works.
+        destroy_model_parallel()
+        destroy_distributed_environment()
 
 
 def test_lost_partial_flag_gives_up_and_is_reported_instead_of_hanging(tmp_path):

@@ -53,7 +53,11 @@ def _worker(rank, world_size, init_method, chunks, trigger, direction, bias, bat
             assert error <= TOLERANCE, f"call {call}: relative error {error:.3e}"
         torch.cuda.synchronize()
     finally:
-        dist.destroy_process_group()
+        from xfuser.core.distributed.parallel_state import destroy_distributed_environment, destroy_model_parallel
+
+        # Releases the SDMA state cached under the group's name while the group still works.
+        destroy_model_parallel()
+        destroy_distributed_environment()
 
 
 @pytest.mark.parametrize("direction", ["push", "pull"])
@@ -108,7 +112,11 @@ def _two_groups_worker(rank, world_size, init_method):
             assert error <= TOLERANCE, f"call {call} on a group of {size}: relative error {error:.3e}"
         torch.cuda.synchronize()
     finally:
-        dist.destroy_process_group()
+        from xfuser.core.distributed.parallel_state import destroy_distributed_environment, destroy_model_parallel
+
+        # Releases the SDMA state cached under the group's name while the group still works.
+        destroy_model_parallel()
+        destroy_distributed_environment()
 
 
 def test_sdma_all_gather_linear_on_two_group_sizes(tmp_path):
@@ -122,6 +130,8 @@ def test_sdma_all_gather_linear_on_two_group_sizes(tmp_path):
 def _lost_flag_worker(rank, world_size, init_method):
     import os
 
+    # Restored below: the rank pool runs the next test bodies in these processes.
+    saved_env = {name: os.environ.get(name) for name in ("XDIT_TP_SDMA_WAIT_S", "XDIT_TP_SDMA_ON_TIMEOUT")}
     os.environ["XDIT_TP_SDMA_WAIT_S"] = "2"
     os.environ["XDIT_TP_SDMA_ON_TIMEOUT"] = "raise"
     import time
@@ -157,7 +167,16 @@ def _lost_flag_worker(rank, world_size, init_method):
         # Recorded once: the next check is clean.
         sdma.raise_if_waits_gave_up(group_name)
     finally:
-        dist.destroy_process_group()
+        from xfuser.core.distributed.parallel_state import destroy_distributed_environment, destroy_model_parallel
+
+        # Releases the SDMA state cached under the group's name while the group still works.
+        destroy_model_parallel()
+        destroy_distributed_environment()
+        for name, value in saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 def test_lost_flag_gives_up_and_is_reported_instead_of_hanging(tmp_path):

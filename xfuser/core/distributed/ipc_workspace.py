@@ -187,6 +187,24 @@ def get_ipc_workspace(group_name: str, min_size: int) -> IpcWorkspace:
     return ws
 
 
+def release_all() -> None:
+    """Free every workspace of this process; collective over the ranks of each workspace's group.
+
+    Call it before the process groups are destroyed. A workspace keeps its process group, and
+    get_ipc_workspace() gives the cached workspace for the same group name, so a parallel state set
+    up again (whose groups reuse the names) would get a workspace on a destroyed group. The
+    workspaces are freed in the order of their group names, the same on every rank. A workspace
+    whose group is already destroyed is dropped without freeing its memory.
+    """
+    workspaces = [_workspaces[name] for name in sorted(_workspaces)]
+    _workspaces.clear()
+    for ws in workspaces:
+        if dist.is_initialized() and ws.group in dist.distributed_c10d._world.pg_map:
+            ws.free()
+        else:
+            logger.warning("hipIpc workspace of a destroyed process group: dropped without freeing it")
+
+
 def get_workspace(group_name: str, min_size: int):
     """The IPC workspace when enabled(), else torch's symmetric-memory workspace."""
     if enabled():

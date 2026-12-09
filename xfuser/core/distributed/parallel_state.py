@@ -648,15 +648,31 @@ def destroy_model_parallel():
 
 
 def _release_sdma():
-    """Release the SDMA peer groups while their process groups still work.
+    """Release the SDMA state cached per process group while the groups still work.
+
+    That is the SDMA peer groups, the relays, the TP SDMA groups and their hipIpc
+    workspaces. Each is cached under its group's name or ranks, which a parallel state
+    set up again reuses for new groups.
 
     Collective: every rank of a group calls destroy_model_parallel. If no SDMA call
-    made a peer group in this process, it does nothing: it does not load the
-    transport library and runs no collective.
+    made such state in this process, it does nothing: it does not load the transport
+    library and runs no collective.
     """
-    ulysses = sys.modules.get("xfuser.core.distributed.sdma.ulysses")
-    if ulysses is not None:
-        ulysses.reset()
+    for name in (
+        "xfuser.core.distributed.sdma.ulysses",
+        "xfuser.core.distributed.sdma.relay",
+        "xfuser.model_executor.layers.tp_relay",
+    ):
+        module = sys.modules.get(name)
+        if module is not None:
+            module.reset()
+    sdma_all_gather = sys.modules.get("xfuser.model_executor.layers.sdma_all_gather")
+    if sdma_all_gather is not None:
+        sdma_all_gather.release()
+    # Collective over each workspace's group: the TP SDMA ops' inboxes.
+    ipc_workspace = sys.modules.get("xfuser.core.distributed.ipc_workspace")
+    if ipc_workspace is not None:
+        ipc_workspace.release_all()
     transport = sys.modules.get("xfuser.core.distributed.sdma.transport")
     if transport is not None:
         transport.close_all()

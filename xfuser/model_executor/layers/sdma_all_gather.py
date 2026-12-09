@@ -207,6 +207,19 @@ def _group(group_name: str, direction: str) -> _Group:
     return _groups[group_name, direction]
 
 
+def release() -> None:
+    """Forget the groups and restart the call numbers, before the process groups are destroyed.
+
+    A _Group keeps its group's size, rank and engine plan under the group's name, which a parallel
+    state set up again can give to a group of other ranks. Every rank of a new group must also number
+    its calls from the same start, as the flags carry the call number. The workspaces are
+    ipc_workspace's; it releases them itself.
+    """
+    global _slot, _call
+    _groups.clear()
+    _slot = _call = 0
+
+
 def engine_plan(group_name: str, direction: str = "push") -> dict:
     """This rank's SDMA engines: {peer rank: engine, "flags": engine}."""
     g = _group(group_name, direction)
