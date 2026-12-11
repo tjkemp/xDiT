@@ -311,6 +311,7 @@ def _relay_worker(rank, world_size, init_method, cfg, tp):
     from xfuser.core.distributed.parallel_state import destroy_distributed_environment, destroy_model_parallel
     from xfuser.core.distributed.sdma import relay, ulysses
 
+    saved_relay = os.environ.get("XDIT_ULYSSES_SDMA_RELAY")
     os.environ["XDIT_ULYSSES_SDMA_RELAY"] = "1"
     try:
         torch.cuda.set_device(rank)
@@ -349,6 +350,11 @@ def _relay_worker(rank, world_size, init_method, cfg, tp):
     finally:
         destroy_model_parallel()
         destroy_distributed_environment()
+        # A reused rank process must not relay in later tests.
+        if saved_relay is None:
+            os.environ.pop("XDIT_ULYSSES_SDMA_RELAY", None)
+        else:
+            os.environ["XDIT_ULYSSES_SDMA_RELAY"] = saved_relay
 
 
 @pytest.mark.parametrize("world_size, cfg, tp", [(4, 2, 1), (8, 1, 4)])
